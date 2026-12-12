@@ -12,9 +12,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,6 +78,10 @@ func TestChrome(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		io.WriteString(w, chromePage)
 	})
+	mux.HandleFunc("/direct", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<!doctype html><title>direct</title><p>Loaded without px.`)
+	})
 	mux.HandleFunc("/chat", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
@@ -89,6 +96,16 @@ func TestChrome(t *testing.T) {
 		io.WriteString(w, "event: done\ndata: {}\n\n")
 	})
 	site := lanServer(t, mux)
+	// Plain HTTP for loads that skip px: Chrome trusts the site's cert only through px.
+	ln, err := net.Listen("tcp", lanIP(t)+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := httptest.NewUnstartedServer(mux)
+	plain.Listener.Close()
+	plain.Listener = ln
+	plain.Start()
+	defer plain.Close()
 
 	profile, err := os.MkdirTemp("", "px-chrome-profile")
 	if err != nil {
@@ -162,8 +179,21 @@ func TestChrome(t *testing.T) {
 	retype := func(sel, v string) chromedp.Action[chromedp.Void] {
 		return chromedp.Steps(chromedp.Evaluate[chromedp.Void](`document.querySelector("`+sel+`").select()`), chromedp.SendKeys(sel, v))
 	}
-	if err := chromedp.Do(pop, chromedp.EmulateViewport(300, 230), chromedp.Navigate("chrome-extension://"+extID+"/popup.html"),
-		retype("#label", "gate4"), retype("#port", port)); err != nil {
+	// A new profile starts on, without fallback, and with a random adjective_noun label.
+	if err := chromedp.Do(pop, chromedp.EmulateViewport(300, 330), chromedp.Navigate("chrome-extension://"+extID+"/popup.html")); err != nil {
+		t.Fatal(err)
+	}
+	wait(pop, `document.getElementById("label").value !== ""`)
+	type form struct {
+		Label        string
+		On, Fallback bool
+	}
+	f, err := chromedp.Run(pop, chromedp.Evaluate[form](`({Label: $("label").value, On: $("on").checked, Fallback: $("fallback").checked})`))
+	if err != nil || !regexp.MustCompile(`^[a-z]+_[a-z]+$`).MatchString(f.Label) || !f.On || f.Fallback {
+		t.Fatalf("a new profile's popup: %+v, %v", f, err)
+	}
+	t.Logf("a new profile's label: %s", f.Label)
+	if err := chromedp.Do(pop, retype("#label", "gate4"), retype("#port", port)); err != nil {
 		t.Fatal(err)
 	}
 	wait(pop, `document.getElementById("status").textContent.includes(":`+port+`")`)
@@ -173,7 +203,13 @@ func TestChrome(t *testing.T) {
 	}
 	t.Logf("popup, px running: %s", want)
 	shot(pop, "popup-running.png")
+	proxied := `chrome.proxy.settings.get({}).then(d => d.value.mode === "fixed_servers" && d.value.rules.singleProxy.port === ` + port + `)`
+	badge := func(want string) { t.Helper(); wait(pop, `chrome.action.getBadgeText({}).then(b => b === "`+want+`")`) }
+	wait(pop, proxied)
+	badge("ON")
+	shot(pop, "popup-on.png")
 
+	// Without fallback, a page fails while px is stopped: nothing goes around px.
 	p.stop()
 	chromedp.Do(pop, chromedp.Reload())
 	wait(pop, `document.getElementById("status").textContent !== ""`)
@@ -183,23 +219,59 @@ func TestChrome(t *testing.T) {
 	}
 	t.Logf("popup, px stopped: %s", want)
 	shot(pop, "popup-stopped.png")
-
-	p.serve()
-	chromedp.Do(pop, chromedp.Reload())
-	wait(pop, `document.getElementById("status").textContent.startsWith("px instance t")`)
-	if err := chromedp.Do(pop, chromedp.Click("#on")); err != nil {
-		t.Fatal(err)
-	}
-	wait(pop, `chrome.proxy.settings.get({}).then(d => d.value.mode === "fixed_servers" && d.value.rules.singleProxy.port === `+port+`)`)
-	badge, err := chromedp.Run(pop, chromedp.Evaluate[string](`chrome.action.getBadgeText({})`, chromedp.EvalAwaitPromise))
-	if err != nil || badge != "ON" {
-		t.Fatalf("badge %q, %v", badge, err)
-	}
-	shot(pop, "popup-on.png")
-
-	// A page that streams an SSE reply, through px.
 	page, cancelPage := chromedp.NewContext(bctx)
 	defer cancelPage()
+	if err := chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct")); err == nil || !strings.Contains(err.Error(), "ERR_PROXY_CONNECTION_FAILED") {
+		t.Fatalf("a page with px stopped and no fallback: %v, want ERR_PROXY_CONNECTION_FAILED", err)
+	}
+	wait(pop, proxied)
+	badge("ON")
+
+	// Fallback on: with px stopped, the profile browses directly.
+	if err := chromedp.Do(pop, chromedp.Click("#fallback")); err != nil {
+		t.Fatal(err)
+	}
+	notProxied := `chrome.proxy.settings.get({}).then(d => d.value.mode !== "fixed_servers")`
+	wait(pop, notProxied)
+	badge("DOWN")
+	shot(pop, "popup-fallback.png")
+	if err := chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct?n=1")); err != nil {
+		t.Fatalf("a page with px stopped and fallback on: %v", err)
+	}
+	t.Logf("fallback on, px stopped: the page loads directly and the badge shows DOWN")
+
+	// px is back: the next page load finds it and goes back through px.
+	p.serve()
+	chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct?n=2"))
+	wait(pop, proxied)
+	badge("ON")
+	t.Logf("fallback on, px back: the next page load set the proxy again")
+
+	// px stops while on: the failed page load reloads directly.
+	p.stop()
+	chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct?n=3")) // fails, then the extension reloads it
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		// The reload can land mid-evaluation, so errors here are retried.
+		if ok, _ := chromedp.Run(page, chromedp.Evaluate[bool](`location.href === "`+plain.URL+`/direct?n=3" && document.title === "direct"`)); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the page that failed with px stopped wasn't reloaded directly")
+		}
+	}
+	wait(pop, notProxied)
+	badge("DOWN")
+	t.Logf("fallback on, px stopped mid-session: the failed page reloaded directly")
+
+	// Fallback off again, px back.
+	p.serve()
+	if err := chromedp.Do(pop, chromedp.Click("#fallback")); err != nil {
+		t.Fatal(err)
+	}
+	wait(pop, proxied)
+	badge("ON")
+
+	// A page that streams an SSE reply, through px.
 	if err := chromedp.Do(page, chromedp.Navigate(site.URL+"/")); err != nil {
 		t.Fatal(err)
 	}

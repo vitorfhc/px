@@ -13,12 +13,13 @@ async function check(port) {
   }
 }
 
-chrome.storage.local.get(["on", "port", "label"]).then((s) => {
-  s = { on: true, port: 8090, label: "chrome", ...s };
-  $("label").value = s.label;
+chrome.storage.local.get(["on", "port", "fallback"]).then(async (s) => {
+  s = { on: true, port: 8090, fallback: false, ...s };
+  $("label").value = await savedLabel();
   $("port").value = s.port;
   $("on").checked = s.on;
-  onNote();
+  $("fallback").checked = s.fallback;
+  notes();
   check(s.port);
 });
 
@@ -36,7 +37,13 @@ $("port").oninput = () => {
   chrome.storage.local.set({ port });
   check(port);
 };
-const onNote = () => ($("on-note").textContent = $("on").checked
-  ? "Every request from this Chrome profile goes through px. Untick to browse directly."
-  : "Off: this profile browses directly and px sees nothing.");
-$("on").onchange = () => { onNote(); chrome.storage.local.set({ on: $("on").checked }); };
+const notes = () => {
+  $("on-note").textContent = $("on").checked
+    ? "Every request from this Chrome profile goes through px. Untick to browse directly."
+    : "Off: this profile browses directly and px sees nothing.";
+  $("fallback-note").textContent = $("fallback").checked
+    ? "While px doesn't answer, this profile browses directly and px sees nothing (badge DOWN). It goes back through px at the next page load once px answers, or within 30 s."
+    : "Off: while px isn't running, pages fail to load instead of going around px.";
+};
+$("on").onchange = () => { notes(); chrome.storage.local.set({ on: $("on").checked }); };
+$("fallback").onchange = () => { notes(); chrome.storage.local.set({ fallback: $("fallback").checked }); };

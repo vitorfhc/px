@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,8 +64,26 @@ func TestEnvRoutesTools(t *testing.T) {
 		}
 	}
 
+	// Without --label, px env picks a random adjective_noun and says so on stderr.
+	out, err := p.sh(`eval "$(px env)" && curl -sS `+s.URL+`/random && echo " label=$PX_LABEL"`, "PX_INSTANCE=")
+	m := regexp.MustCompile(` label=([a-z]+_[a-z]+)\n`).FindStringSubmatch(out)
+	if err != nil || m == nil || !strings.Contains(out, "hello /random") ||
+		!strings.Contains(out, "px: label "+m[1]+", picked at random: pass --label "+m[1]+" to keep it\n") {
+		t.Errorf("px env without --label: %v\n%s", err, out)
+	} else {
+		<-seen
+		p.lastID()
+		if ls := p.pxOK("ls", "--label", m[1]); !strings.Contains(ls, "/random") {
+			t.Errorf("not recorded with the random label %s:\n%s", m[1], ls)
+		}
+	}
+	// It keeps a PX_LABEL already set, and picks nothing.
+	if out, err := p.sh(`eval "$(px env)" && echo "label=$PX_LABEL"`, "PX_INSTANCE=", "PX_LABEL=keep"); err != nil || !strings.HasSuffix(out, "\nlabel=keep\n") || strings.Contains(out, "random") {
+		t.Errorf("px env with PX_LABEL=keep: %v %q", err, out)
+	}
+
 	// A failed px env stops the && chain.
-	out, _ := p.sh(`eval "$(px env --label t -i nosuch)" && echo RAN`)
+	out, _ = p.sh(`eval "$(px env --label t -i nosuch)" && echo RAN`)
 	if strings.Contains(out, "RAN") {
 		t.Errorf("curl ran after px env failed: %s", out)
 	}

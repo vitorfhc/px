@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -234,5 +236,33 @@ func TestWSFrames(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(filepath.Join(dir, "tmp")); len(left) != 0 {
 		t.Errorf("tmp/ keeps %d files", len(left))
+	}
+}
+
+// The extension gives each Chrome profile its first label from the same words.
+func TestRandomLabel(t *testing.T) {
+	js, err := os.ReadFile("../../extension/names.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	words := func(name string) []string {
+		_, rest, _ := strings.Cut(string(js), "const "+name+" = (")
+		list, _, _ := strings.Cut(rest, ").split")
+		var w []string
+		for _, q := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(list, -1) {
+			w = append(w, q[1])
+		}
+		return strings.Fields(strings.Join(w, ""))
+	}
+	if js := words("adjectives"); !slices.Equal(js, adjectives) {
+		t.Errorf("names.js adjectives differ from names.go:\n%v\n%v", js, adjectives)
+	}
+	if js := words("nouns"); !slices.Equal(js, nouns) {
+		t.Errorf("names.js nouns differ from names.go:\n%v\n%v", js, nouns)
+	}
+	for range 100 {
+		if l := randomLabel(); !labelRE.MatchString(l) || !regexp.MustCompile(`^[a-z]+_[a-z]+$`).MatchString(l) {
+			t.Fatalf("randomLabel() = %q", l)
+		}
 	}
 }

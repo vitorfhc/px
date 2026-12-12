@@ -168,7 +168,8 @@ px show 1 --resp --head                         # one request, narrowed
 
 Every client sends a label as its proxy username, so you can tell traffic
 apart. Without one, px answers 407 and curl prints
-`CONNECT tunnel failed, response 407`.
+`CONNECT tunnel failed, response 407`. `px env` without `--label` picks a
+random name like `brave_otter`, as the extension does for each Chrome profile.
 
 `px --help` lists every command; `px CMD --help` gives flags and examples.
 
@@ -181,9 +182,15 @@ a label.
 
 1. Open `chrome://extensions`, turn on Developer mode, click **Load unpacked**
    and pick the `extension/` folder of your clone.
-2. In its popup, set the port `px ps` shows and a label (default `chrome`),
-   check that "px is on" is ticked (it is by default). The popup names the instance answering on that port, and
-   the badge shows `ON`.
+2. In its popup, set the port `px ps` shows and, if you like, a label (each
+   profile starts with a random one like `brave_otter`). Check that "px is on"
+   is ticked (it is by default). The popup names the instance answering on
+   that port, and the badge shows `ON`.
+
+By default a stopped px makes pages fail, so nothing goes around px unseen.
+Tick "Browse directly while px isn't running" to browse directly instead: the
+badge shows `DOWN` until px answers again, which the extension notices at the
+next page load or within 30 seconds.
 
 One profile serves one target. Disable Caido's extension in a px profile, since
 both set Chrome's proxy. A new label applies only after quitting Chrome (⌘Q) or

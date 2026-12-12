@@ -197,7 +197,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 | `px serve NAME [same flags]` | The same, in the foreground (for launchd, tmux or tests). Takes the instance's lock, or exits 2 if another process holds it |
 | `px stop NAME` | SIGTERM to the lock holder, then waits for the flush. Requests still in flight end as `aborted` |
 | `px ps` | One line per instance folder: name, state (by its lock), port, pid, requests, store size, mirror files, dropped mirror jobs, last request time |
-| `px env --label L` | `export` lines: `http_proxy`, `https_proxy`, `HTTP_PROXY` and `HTTPS_PROXY` with the label as credentials; `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1,::1`; `NODE_USE_ENV_PROXY=1`; `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` set to the CA; `PX_INSTANCE` and `PX_LABEL`. `--label` is required. On any error it also prints `false` on stdout, so `eval "$(px env …)" && curl …` stops instead of sending around px (a failed command substitution leaves `eval` an empty string, which succeeds). `--help` says that Java tools can't be labeled (Java refuses Basic auth on CONNECT) and that Go tools need `SSL_CERT_FILE` or their own `-k` |
+| `px env [--label L]` | `export` lines: `http_proxy`, `https_proxy`, `HTTP_PROXY` and `HTTPS_PROXY` with the label as credentials; `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1,::1`; `NODE_USE_ENV_PROXY=1`; `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` set to the CA; `PX_INSTANCE` and `PX_LABEL`. Without `--label` it keeps a valid `PX_LABEL`, else picks a random `adjective_noun` like the extension's (`brave_otter`) and names it on stderr: `px: label brave_otter, picked at random: pass --label brave_otter to keep it`. On any error it also prints `false` on stdout, so `eval "$(px env …)" && curl …` stops instead of sending around px (a failed command substitution leaves `eval` an empty string, which succeeds). `--help` says that Java tools can't be labeled (Java refuses Basic auth on CONNECT) and that Go tools need `SSL_CERT_FILE` or their own `-k` |
 | `px ca [--import CERT KEY]` | Prints the CA path, the leaf SPKI hash, the macOS trust command (`security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db …`) and the command that removes the cert with its trust (`security delete-certificate -t -Z <SHA-256> ~/Library/Keychains/login.keychain-db`; `remove-trusted-cert` would leave the cert behind), without running either. `--import` checks that the key matches and the cert is a CA, and says it applies from the next start |
 | `px ls [filters] [--limit N] [--before-id N] [--after-id N] [--follow DUR] [--json] [--ids]` | History, newest first; with `--after-id`, oldest first |
 | `px show ID [--req\|--resp] [--head\|--body\|--header RE] [--max N] [--sse\|--sse-text --sse-path P] [--ws]` | One request: the request line, headers and body, then the same for the response. Header values are cut at 200 characters and bodies at 2,000 decoded characters; `--max N` raises both. Each cut gives what is left and the `--max` that prints it. A binary body becomes a one-line summary. Narrower views, each combining with `--req` or `--resp`: `--head` prints only the start line and headers; `--body` prints only the body, still cut; `--header RE` prints only the headers whose name matches RE in full, case-insensitive like `--host`, with their values uncut (`--header 'set-cookie\|location'`) |
@@ -337,20 +337,22 @@ It drops Caido's list of entries, its colors, its port auto-detect, its host fie
 The px extension:
 
 - MV3, plain JS, no build step, at most about 150 lines including the popup.
-- Permissions: `proxy`, `webRequest`, `webRequestAuthProvider` and `storage`; host permission `<all_urls>`.
+- Permissions: `proxy`, `webRequest`, `webRequestAuthProvider`, `storage` and `alarms`; host permission `<all_urls>`.
 - **Popup:**
-  - the label, which starts as `chrome` and is checked against the label rule as it is typed;
+  - the label, checked against the label rule as it is typed. A new profile starts with a random `adjective_noun` name, like Docker's container names (`brave_otter`), picked once and kept;
   - a port field;
-  - an on/off switch.
+  - an on/off switch, on by default;
+  - "Browse directly while px isn't running", off by default.
 
   The proxy is always `127.0.0.1:PORT`. When the popup opens, it calls `GET http://127.0.0.1:PORT/` and shows the instance name px returns, or `nothing answers on 127.0.0.1:PORT: run px ps, then px start NAME`. Changing the port while on applies at once.
 - **Background:**
   - Sets the proxy as above, with no bypass list, since Chrome already sends loopback addresses direct.
   - Off is `chrome.proxy.settings.clear({scope: "regular"})`. Caido's `{mode: "system"}` would override another proxy extension and leave it showing ON while traffic goes direct.
   - Answers `webRequest.onAuthRequired` (`asyncBlocking`) only when `isProxy` is true and the challenger is `127.0.0.1:PORT`, with `{username: label, password: "px"}`. It answers each request id once, then cancels, so a rejected label can't loop.
-- **Storage:** `chrome.storage.local`, so each profile keeps its own label and port.
+  - **Fallback**, only while on and "browse directly" is ticked: when `GET http://127.0.0.1:PORT/` doesn't return px's answer within 2 s, the extension clears the proxy setting, so the profile browses directly and px sees nothing. It checks when the setting changes or the worker starts, when a request fails with `net::ERR_PROXY_CONNECTION_FAILED` (a failed `GET` page load is then reloaded directly), on each page load while direct, and every 30 s (`chrome.alarms`). The page load that finds px back still goes direct; the next request goes through px. Unticked, a stopped px makes pages fail, so nothing goes around px unseen.
+- **Storage:** `chrome.storage.local`, so each profile keeps its own label, port and switches.
 - **Label changes:** Chrome caches proxy credentials, so a new label applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, which restarts every profile. Closing the windows isn't enough on macOS. The popup says so under the label field.
-- **Badge:** `ON` while on, empty while off. Chrome fits only about four characters, so a label wouldn't fit.
+- **Badge:** `ON` while traffic goes through px, `DOWN` while the fallback browses directly (the tooltip says why), empty while off. Chrome fits only about four characters, so a label wouldn't fit.
 - **Install:** `chrome://extensions`, Developer mode, Load unpacked on the `extension/` folder of the px clone, documented in the README.
 
 ## Skill (`skills/px/SKILL.md`) and README
@@ -444,7 +446,7 @@ All of these must pass, with their output shown.
   - an h2 echo works full duplex.
 - **WebSocket:** 100 text and binary frames each way with permessage-deflate and context takeover, using `coder/websocket` as the peer. They are recorded in order, and `px show --ws` prints them decoded.
 - **Encodings:** for gzip, br and zstd responses, the stored bytes match the server's (SHA-256), and `--resp` and `px show` see the decoded text.
-- **Labels:** no credentials gets a 407 with the hint; the label is recorded; `--label` filters on it. The `px env` lines route curl, Node and Python through px with the label.
+- **Labels:** no credentials gets a 407 with the hint; the label is recorded; `--label` filters on it. The `px env` lines route curl, Node and Python through px with the label; without `--label`, `px env` keeps `PX_LABEL` or picks a random `adjective_noun`, the same words as the extension's.
 - **Crash:** `kill -9` mid-stream, then restart. The row is `aborted` with its partial body, and `tmp/` is empty.
 - **Mirror:** a test site with an external script, a module import, an `import()` chunk, inline scripts and a cross-site script produces:
   - the files at the paths the layout rules give, formatted, with README.md at the root. The site includes `/` (`index.html`), a page at `/a` beside a script at `/a/b.js`, and a script served without `.js`;
@@ -481,7 +483,10 @@ All of these must pass, with their output shown.
 - Use the private copy of Chrome for Testing at `.chrome/Google Chrome for Testing.app` in the repo (gitignored; copied from Playwright's cache, which other agents share). Branded Chrome 137 and later ignores `--load-extension`. Launch it with chromedp's exec allocator, a new temporary `--user-data-dir` per run and `--remote-debugging-port=0`; never attach to a running browser, kill Chrome by name, or open URLs in the default browser. Drive it with chromedp: a temporary `--user-data-dir`, `--load-extension=extension`, and `--ignore-certificate-errors-spki-list=<px ca hash>`.
 - Chrome sends loopback addresses direct and leaves name resolution to the proxy, so serve the test page on this Mac's non-loopback IP, or use a public SSE endpoint.
 - It shows:
+  - a new profile's label is a random `adjective_noun`, and the extension is on with the fallback off;
   - the popup shows the instance name, and with px stopped it shows the `px start` hint;
+  - with px stopped and the fallback off, a page fails with `ERR_PROXY_CONNECTION_FAILED` and the proxy stays set;
+  - with the fallback on, a page loads directly while px is stopped (badge `DOWN`), the next page load after px starts sets the proxy again (badge `ON`), and a page load that fails because px stopped is reloaded directly;
   - the traffic carries the label;
   - a page streaming SSE shows its tokens one by one while px records them.
 - Evidence in the reply: `px ls`, `px show --sse-text --sse-path …`, and a screenshot or timing log.

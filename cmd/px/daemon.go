@@ -544,7 +544,7 @@ func dirSize(dir string) int64 {
 	return n
 }
 
-const envHelp = `px env --label L
+const envHelp = `px env [--label L]
 
 Prints export lines that route a shell's tools through this instance with
 label L: http_proxy, https_proxy, HTTP_PROXY, HTTPS_PROXY (label as the
@@ -553,11 +553,14 @@ REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, PX_INSTANCE and PX_LABEL. On any error it
 prints "false", so eval "$(px env ...)" && curl stops instead of going
 around px. Run both in one shell command: an agent's shell may not keep
 variables between calls.
+Without --label it keeps PX_LABEL, else picks a random name like brave_otter
+and says so on stderr. Pass the same --label every time to keep your
+requests under one label.
 Java tools can't be labeled (Java refuses Basic auth on CONNECT). Go tools
 also need SSL_CERT_FILE=<the CA> or their own -k.
 
 Flags:
-  --label L   required: 1-64 of [A-Za-z0-9._+-]
+  --label L   1-64 of [A-Za-z0-9._+-]; default PX_LABEL, else a random adjective_noun
   -i NAME     instance
 
 Examples:
@@ -581,8 +584,11 @@ func env(args []string, label string) error {
 	if len(args) > 0 {
 		return usage("px env takes no arguments: px env --label me")
 	}
+	picked := false
 	if label == "" {
-		return usage("px env needs --label: px env --label me")
+		if label = os.Getenv("PX_LABEL"); !labelRE.MatchString(label) {
+			label, picked = randomLabel(), true
+		}
 	}
 	if !labelRE.MatchString(label) {
 		return usage("bad label %q: use 1-64 of [A-Za-z0-9._+-]", label)
@@ -611,5 +617,8 @@ func env(args []string, label string) error {
 		stdout.printf("export %s=%s\n", k, ca)
 	}
 	stdout.printf("export PX_INSTANCE=%s\nexport PX_LABEL=%s\n", shq(in.name), shq(label))
+	if picked {
+		note("label %s, picked at random: pass --label %s to keep it", label, label)
+	}
 	return nil
 }

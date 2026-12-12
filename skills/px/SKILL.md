@@ -40,8 +40,9 @@ eval "$(px env --label me)" && curl -s https://acme.com/api/me
 ```
 
 `px env` routes curl, Node and Python through px with your label and its CA;
-when it fails, `&&` stops curl from going around px. Without a label px
-answers 407, and curl shows only `CONNECT tunnel failed, response 407`.
+when it fails, `&&` stops curl from going around px. Keep one `--label`: without
+one, px env (like Chrome, per profile) picks a random name such as `brave_otter`.
+With no label at all, curl shows only `CONNECT tunnel failed, response 407`.
 
 ## Find requests
 
@@ -102,9 +103,8 @@ curl -K /tmp/r.curlrc 'https://acme.com/api/items?id=2'
 curl -K /tmp/r.curlrc -H 'Content-Type: application/json' -d '{"id":3}' https://acme.com/api/items
 ```
 
-Its cookies live in `/tmp/r.curlrc.jar`, which curl reads and updates, so
-cookies the server sets carry into the next replay. With `-d`, add the
-`Content-Type`, or curl sends form-urlencoded.
+Cookies live in `/tmp/r.curlrc.jar`, which curl reads and updates, so they carry
+into the next replay. With `-d`, add the `Content-Type`, or curl sends form-urlencoded.
 
 ## Read WebSocket frames
 

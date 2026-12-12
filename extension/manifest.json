@@ -3,7 +3,7 @@
   "name": "px",
   "version": "0.1.0",
   "description": "Sends this profile's traffic through px on 127.0.0.1, with a label.",
-  "permissions": ["proxy", "webRequest", "webRequestAuthProvider", "storage"],
+  "permissions": ["proxy", "webRequest", "webRequestAuthProvider", "storage", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html", "default_title": "px" }
