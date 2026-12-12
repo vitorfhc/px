@@ -6,7 +6,7 @@ it, records everything per target, and answers history queries in output short
 enough for an agent's context. It also mirrors the JS and HTML it sees into a
 git-versioned folder.
 
-> Status: the proxy, history, `curl` replay and WebSockets work. The mirror,
+> Status: the proxy, history, `curl` replay, WebSockets and the mirror work.
 > `prune`, the Chrome extension and the agent skill are in progress.
 
 ## Install
@@ -34,6 +34,16 @@ apart. Without one, px answers 407 and curl prints
 
 `px --help` lists every command; `px CMD --help` gives flags and examples.
 
+## The mirror
+
+Each instance writes the JS it sees, and the HTML a browser loads as a page,
+formatted, into `~/.px/instances/NAME/static/` (`--mirror DIR` moves it). The
+folder reads like the URLs (`app.acme.com/assets/main.js`), and its README.md
+states the few naming rules. It is a git repo: every version is a commit, so
+`git log -p -- FILE` shows how a script changed. `px static ls` lists the files
+and `px static info FILE` the requests and pages behind one. `--no-mirror`
+turns it off.
+
 ## Trusting the CA
 
 px signs certificates with its own CA, created on first use. `px ca` prints
@@ -50,6 +60,7 @@ its path and two ways to trust it, without running either:
 
 - After a reboot or `px stop`, pages in that profile fail with a proxy error
   until `px start NAME`. `px ps` lists names, ports and store sizes.
-- Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME`.
+- Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME` and any
+  `--mirror` folder.
 - Uninstall: stop each instance, run the removal command `px ca` prints,
   then delete `~/.px` and the binary.

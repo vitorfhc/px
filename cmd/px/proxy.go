@@ -581,8 +581,8 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		kind = "ws"
 	}
-	rec.status = resp.StatusCode
-	p.w.respond(id, resp.StatusCode, headerText("", resp.Header), time.Since(start).Milliseconds(), ct, resp.Header.Get("Content-Encoding"), kind)
+	rec.status, rec.ctype, rec.cenc = resp.StatusCode, ct, resp.Header.Get("Content-Encoding")
+	p.w.respond(id, resp.StatusCode, headerText("", resp.Header), time.Since(start).Milliseconds(), ct, rec.cenc, kind)
 	if kind == "ws" {
 		p.relay(w, r, resp, &rec, start, end)
 		return
