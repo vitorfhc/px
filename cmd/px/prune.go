@@ -1,0 +1,165 @@
+package main
+
+import (
+	"flag"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+const pruneHelp = `px prune (--before T | filters) [--dry-run]
+
+Deletes old or matching traffic from a stopped instance: the requests, their
+headers, SSE timings and WebSocket frames, then every body file no request
+uses anymore. Prints the counts and the bytes freed. The mirror keeps its
+files and history; the database reuses its freed pages for new traffic.
+
+Flags:
+  -i NAME       instance; it must be stopped (px stop NAME)
+  --before T    requests that started before T: 12h, 7d, or RFC 3339
+  --dry-run     print what would go, delete nothing
+
+` + filterHelp + `
+Examples:
+  px stop acme && px prune -i acme --before 7d && px start acme
+  px prune -i acme --host '.*\.cdn\.acme\.com' --dry-run
+  px prune -i acme --status '404' --before 1d
+`
+
+func setupPrune(fset *flag.FlagSet) func([]string) error {
+	f := &filters{}
+	addFilters(fset, f)
+	before := fset.String("before", "", "")
+	dry := fset.Bool("dry-run", false, "")
+	return func(args []string) error {
+		if len(args) > 0 {
+			return usage("px prune takes no arguments: px prune --help")
+		}
+		if *before == "" && !f.any() {
+			return usage("px prune needs --before or a filter: px prune --before 7d")
+		}
+		w, err := f.build()
+		if err != nil {
+			return err
+		}
+		if *before != "" {
+			t, err := parseTime(*before)
+			if err != nil {
+				return err
+			}
+			w.conds = append(w.conds, "start_ms < ?")
+			w.args = append(w.args, t.UnixMilli())
+		}
+		in, err := resolve()
+		if err != nil {
+			return err
+		}
+		// The daemon's lock: holding it keeps px serve from starting meanwhile.
+		lf, err := os.OpenFile(filepath.Join(in.dir, "lock"), os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return err
+		}
+		defer lf.Close()
+		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			return usage("instance %s is running: px stop %s, prune, then px start %s", in.name, in.name, in.name)
+		}
+		db, err := openWrite(in.dir)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		var ids []int64
+		if err := scan(db, in.dir, f, w, true, 0, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
+			return err
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec("CREATE TEMP TABLE del(id INTEGER PRIMARY KEY)"); err != nil {
+			return err
+		}
+		ins, err := tx.Prepare("INSERT INTO del VALUES(?)")
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := ins.Exec(id); err != nil {
+				return err
+			}
+		}
+		ins.Close()
+		var n [4]int64
+		for i, q := range []string{
+			"DELETE FROM requests WHERE id IN (SELECT id FROM del)",
+			"DELETE FROM headers WHERE k IN (SELECT id*2 FROM del UNION ALL SELECT id*2+1 FROM del)",
+			"DELETE FROM ws_frames WHERE id IN (SELECT id FROM del)",
+			"DELETE FROM sse_times WHERE id IN (SELECT id FROM del)",
+		} {
+			res, err := tx.Exec(q)
+			if err != nil {
+				return err
+			}
+			n[i], _ = res.RowsAffected()
+		}
+
+		// Walk the body files in hash order beside the hashes still in use,
+		// sorted too, so a store of any size needs no set in memory.
+		rows, err := tx.Query(`SELECT h FROM (SELECT req_hash h FROM requests UNION SELECT resp_hash FROM requests
+			UNION SELECT hash FROM ws_frames) WHERE h <> '' ORDER BY h`)
+		if err != nil {
+			return err
+		}
+		next := func() string {
+			if rows.Next() {
+				var h string
+				rows.Scan(&h)
+				return h
+			}
+			return "\xff"
+		}
+		used := next()
+		var unused []string
+		var freed int64
+		err = filepath.WalkDir(filepath.Join(in.dir, "bodies"), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			hash, ok := strings.CutSuffix(d.Name(), ".zst")
+			for ok && used < hash {
+				used = next()
+			}
+			if ok && used == hash {
+				return nil
+			}
+			if info, err := d.Info(); err == nil {
+				freed += info.Size()
+			}
+			unused = append(unused, p)
+			return nil
+		})
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		verb, freedVerb := "deleted", "freed"
+		if *dry {
+			verb, freedVerb = "would delete", "would free"
+		} else {
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			for _, p := range unused {
+				removeQuiet(p)
+			}
+			db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		}
+		stdout.printf("%s %s requests, %s header sets, %s WebSocket frames, %s SSE timings\n",
+			verb, comma(int(n[0])), comma(int(n[1])), comma(int(n[2])), comma(int(n[3])))
+		stdout.printf("%s %s in %s body files\n", freedVerb, size(freed), comma(len(unused)))
+		return nil
+	}
+}

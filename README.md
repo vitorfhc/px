@@ -6,8 +6,8 @@ it, records everything per target, and answers history queries in output short
 enough for an agent's context. It also mirrors the JS and HTML it sees into a
 git-versioned folder.
 
-> Status: the proxy, history, `curl` replay, WebSockets and the mirror work.
-> `prune`, the Chrome extension and the agent skill are in progress.
+> Status: the proxy, history, `curl` replay, WebSockets, the mirror and
+> `prune` work. The Chrome extension and the agent skill are in progress.
 
 ## Install
 
@@ -60,6 +60,8 @@ its path and two ways to trust it, without running either:
 
 - After a reboot or `px stop`, pages in that profile fail with a proxy error
   until `px start NAME`. `px ps` lists names, ports and store sizes.
+- Free space: `px ps` shows store sizes; `px stop NAME`,
+  `px prune -i NAME --before 7d`, then `px start NAME`.
 - Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME` and any
   `--mirror` folder.
 - Uninstall: stop each instance, run the removal command `px ca` prints,
