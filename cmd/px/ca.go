@@ -36,20 +36,31 @@ type authority struct {
 func caDir() string { return filepath.Join(home(), "ca") }
 
 // loadCA reads the CA, creating it on first use.
-func loadCA() (*authority, error) {
+// lockCA takes the CA folder's flock: two commands may create or import the
+// CA at once, and a reader between the key and the cert would see a mismatch.
+func lockCA() (*os.File, error) {
 	dir := caDir()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	// Two commands may create the CA at once; the flock keeps one pair.
 	lf, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
-	defer lf.Close()
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		lf.Close()
 		return nil, err
 	}
+	return lf, nil
+}
+
+func loadCA() (*authority, error) {
+	lf, err := lockCA()
+	if err != nil {
+		return nil, err
+	}
+	defer lf.Close()
+	dir := caDir()
 	if _, err := os.Stat(filepath.Join(dir, "ca.crt")); errors.Is(err, os.ErrNotExist) {
 		if err := createCA(dir); err != nil {
 			return nil, err
@@ -259,13 +270,16 @@ func setupCA(fs *flag.FlagSet) func([]string) error {
 			if err != nil {
 				return usage("%v", err)
 			}
-			if err := os.MkdirAll(caDir(), 0700); err != nil {
+			lf, err := lockCA()
+			if err != nil {
 				return err
 			}
-			if err := writeKey(filepath.Join(caDir(), "ca.key"), key); err != nil {
-				return err
+			err = writeKey(filepath.Join(caDir(), "ca.key"), key)
+			if err == nil {
+				err = writeFile(filepath.Join(caDir(), "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0644)
 			}
-			if err := writeFile(filepath.Join(caDir(), "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0644); err != nil {
+			lf.Close() // loadCA below takes the lock again
+			if err != nil {
 				return err
 			}
 			note("imported %q; it applies from the next px start", cert.Subject.CommonName)
