@@ -4,10 +4,13 @@
 importScripts("names.js");
 // testPort has no field: gate 4 runs px on another port. The old popup's
 // per-profile "port" is dropped, as px listens on 8090 only.
-const defaults = { on: true, testPort: 8090, fallback: false, target: "" };
+const defaults = { on: true, testPort: 8090, fallback: false, target: "", flip: 0 };
 const settings = async () => {
-  const s = { ...defaults, ...(await chrome.storage.local.get(["on", "testPort", "fallback", "target"])) };
-  return { ...s, port: s.testPort, label: await savedLabel() };
+  const s = { ...defaults, ...(await chrome.storage.local.get(["on", "testPort", "fallback", "target", "flip"])) };
+  // Chrome caches proxy credentials per proxy host:port and only asks again
+  // after a 407, so a new label would never be sent. Each label or target
+  // change swaps between two names for the same px, which drops the cache.
+  return { ...s, port: s.testPort, label: await savedLabel(), host: s.flip % 2 ? "localhost" : "127.0.0.1" };
 };
 chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove("port"));
 
@@ -27,7 +30,7 @@ async function applyNow() {
   direct = s.on && s.fallback && !(await answers(s.port));
   if (s.on && !direct) {
     await chrome.proxy.settings.set({
-      value: { mode: "fixed_servers", rules: { singleProxy: { scheme: "http", host: "127.0.0.1", port: s.port } } },
+      value: { mode: "fixed_servers", rules: { singleProxy: { scheme: "http", host: s.host, port: s.port } } },
       scope: "regular",
     });
   } else {
@@ -47,7 +50,13 @@ async function applyNow() {
 let last = Promise.resolve(), next = null;
 const apply = () => (next ??= last.then(() => { next = null; return (last = applyNow().catch(console.error)); }));
 
-chrome.storage.onChanged.addListener(apply);
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area === "local" && (changes.label || changes.target) && !(changes.flip)) {
+    const { flip = 0 } = await chrome.storage.local.get("flip");
+    return chrome.storage.local.set({ flip: flip + 1 }); // fires this listener again, which applies
+  }
+  apply();
+});
 chrome.alarms.onAlarm.addListener(apply);
 apply();
 
@@ -68,7 +77,7 @@ const answered = new Set();
 chrome.webRequest.onAuthRequired.addListener(
   (d, callback) => {
     settings().then((s) => {
-      if (!d.isProxy || d.challenger.host !== "127.0.0.1" || d.challenger.port !== s.port) return callback({});
+      if (!d.isProxy || !["127.0.0.1", "localhost"].includes(d.challenger.host) || d.challenger.port !== s.port) return callback({});
       if (!s.target || answered.has(d.requestId)) return callback({ cancel: true });
       answered.add(d.requestId);
       callback({ authCredentials: { username: s.target, password: s.label } });
