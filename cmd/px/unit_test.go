@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplitTarget(t *testing.T) {
@@ -127,4 +131,100 @@ func TestWriterAndRecovery(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	db.Close()
+}
+
+func wsFrame(fin bool, op byte, payload []byte, mask bool) []byte {
+	b := []byte{op}
+	if fin {
+		b[0] |= 0x80
+	}
+	m := byte(0)
+	if mask {
+		m = 0x80
+	}
+	switch n := len(payload); {
+	case n < 126:
+		b = append(b, m|byte(n))
+	case n < 1<<16:
+		b = append(b, m|126, byte(n>>8), byte(n))
+	default:
+		b = binary.BigEndian.AppendUint64(append(b, m|127), uint64(n))
+	}
+	p := append([]byte(nil), payload...)
+	if mask {
+		key := []byte{1, 2, 3, 4}
+		b = append(b, key...)
+		for i := range p {
+			p[i] ^= key[i%4]
+		}
+	}
+	return append(b, p...)
+}
+
+// TestWSFrames feeds frames 7 bytes at a time, so headers and masks split
+// across writes, and a 5 MB fragmented message goes through a file.
+func TestWSFrames(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "tmp"), 0700)
+	db, err := openWrite(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w, err := newWriter(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte("0123456789abcdef"), 5<<16) // 5 MB
+	var stream []byte
+	for _, f := range [][]byte{
+		wsFrame(true, 1, []byte("hello"), true),
+		wsFrame(false, 2, big[:2<<20], true),
+		wsFrame(true, 9, []byte("p"), true),
+		wsFrame(false, 0, big[2<<20:4<<20], true),
+		wsFrame(true, 0, big[4<<20:], true),
+		wsFrame(true, 1, nil, false),
+		wsFrame(true, 1, bytes.Repeat([]byte("x"), 300), false),
+	} {
+		stream = append(stream, f...)
+	}
+	orig := append([]byte(nil), stream...)
+	d := &wsDir{rec: &wsRec{p: &proxy{dir: dir, w: w}, id: 1, start: time.Now()}}
+	for i := 0; i < len(stream); i += 7 {
+		d.Write(stream[i:min(i+7, len(stream))])
+	}
+	w.close()
+	if !bytes.Equal(stream, orig) {
+		t.Fatal("the relayed bytes changed")
+	}
+	rows, err := db.Query("SELECT opcode, len, payload, hash FROM ws_frames ORDER BY n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var op, l int
+		var payload []byte
+		var hash string
+		rows.Scan(&op, &l, &payload, &hash)
+		if hash != "" {
+			rc, err := openBody(dir, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, _ = io.ReadAll(rc)
+			rc.Close()
+		}
+		got = append(got, fmt.Sprintf("%d %d %x", op, l, sha256.Sum256(payload)))
+	}
+	rows.Close()
+	sum := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	want := []string{"1 5 " + sum([]byte("hello")), "9 1 " + sum([]byte("p")), fmt.Sprintf("2 %d %s", len(big), sum(big)),
+		"1 0 " + sum(nil), "1 300 " + sum(bytes.Repeat([]byte("x"), 300))}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("frames:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if left, _ := os.ReadDir(filepath.Join(dir, "tmp")); len(left) != 0 {
+		t.Errorf("tmp/ keeps %d files", len(left))
+	}
 }

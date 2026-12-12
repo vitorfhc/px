@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // relay passes a WebSocket's bytes both ways untouched after the 101, while
@@ -69,131 +72,222 @@ type wsRec struct {
 	n     int64
 }
 
+func (wr *wsRec) spill() *spill {
+	return &spill{tmp: filepath.Join(wr.p.dir, "tmp"), h: sha256.New()}
+}
+
 // save records one message (or control frame): small payloads inline,
 // large ones in the body store.
-func (wr *wsRec) save(dir int, op byte, payload []byte) {
+func (wr *wsRec) save(dir int, op byte, s *spill) {
 	wr.mu.Lock()
 	wr.n++
 	n := wr.n
 	wr.mu.Unlock()
 	t := time.Since(wr.start).Milliseconds()
-	inline, hash := payload, ""
-	if len(payload) > 4096 {
-		inline = nil
-		sum := sha256.Sum256(payload)
-		hash = hex.EncodeToString(sum[:])
-		f, err := os.CreateTemp(filepath.Join(wr.p.dir, "tmp"), "ws-")
-		if err != nil {
-			die(err)
-		}
-		_, err = f.Write(payload)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil {
-			err = storeBody(wr.p.dir, f.Name(), hash)
-		}
-		os.Remove(f.Name())
-		if err != nil {
-			die(err)
-		}
+	inline, hash := s.mem, ""
+	if s.n > 4096 {
+		inline, hash = nil, s.store(wr.p.dir)
 	}
-	id, l := wr.id, len(payload)
+	id, l := wr.id, s.n
 	wr.p.w.add(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO ws_frames(id,n,dir,t_ms,opcode,len,payload,hash) VALUES(?,?,?,?,?,?,?,?)`, id, n, dir, t, op, l, inline, hash)
 		return err
 	}, nil)
 }
 
-// wsDir parses one direction's frames from the bytes the relay copies.
-type wsDir struct {
-	rec     *wsRec
-	dir     int
-	buf     []byte
-	msgOp   byte
-	msgComp bool
-	msg     []byte
-	infl    *inflater
-	broken  bool
+// spill holds one payload as it streams in: in memory up to 4 MB, then in a
+// file in tmp/, so a message of any size costs the daemon little memory.
+type spill struct {
+	tmp string
+	mem []byte
+	f   *os.File
+	n   int64
+	h   hash.Hash
 }
 
-func (d *wsDir) Write(b []byte) (int, error) {
-	if d.broken {
-		return len(b), nil
+func (s *spill) Write(b []byte) (int, error) {
+	s.h.Write(b)
+	s.n += int64(len(b))
+	if s.f == nil && len(s.mem)+len(b) > 4<<20 {
+		s.toFile()
 	}
-	d.buf = append(d.buf, b...)
-	for {
-		n := d.frame()
-		if n == 0 {
-			break
-		}
-		d.buf = append(d.buf[:0], d.buf[n:]...)
+	if s.f == nil {
+		s.mem = append(s.mem, b...)
+	} else if _, err := s.f.Write(b); err != nil {
+		die(err)
 	}
 	return len(b), nil
 }
 
-// frame handles one complete frame at the start of buf and returns its size,
-// or 0 when more bytes are needed.
-func (d *wsDir) frame() int {
-	b := d.buf
-	if len(b) < 2 {
-		return 0
+func (s *spill) toFile() {
+	f, err := os.CreateTemp(s.tmp, "ws-")
+	if err == nil {
+		_, err = f.Write(s.mem)
 	}
-	fin, rsv1, op := b[0]&0x80 != 0, b[0]&0x40 != 0, b[0]&0x0f
-	masked, ln, h := b[1]&0x80 != 0, uint64(b[1]&0x7f), 2
-	switch ln {
-	case 126:
-		if len(b) < 4 {
-			return 0
+	if err != nil {
+		die(err)
+	}
+	s.f, s.mem = f, nil
+}
+
+func (s *spill) reader() io.Reader {
+	if s.f == nil {
+		return bytes.NewReader(s.mem)
+	}
+	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+		die(err)
+	}
+	return s.f
+}
+
+// store moves the payload into the body store and returns its hash.
+func (s *spill) store(dir string) string {
+	hash := hex.EncodeToString(s.h.Sum(nil))
+	if s.f == nil {
+		s.toFile()
+	}
+	err := s.f.Close()
+	if err == nil {
+		err = storeBody(dir, s.f.Name(), hash)
+	}
+	os.Remove(s.f.Name())
+	s.f = nil
+	if err != nil {
+		die(err)
+	}
+	return hash
+}
+
+// free drops a payload that won't be recorded.
+func (s *spill) free() {
+	if s.f != nil {
+		s.f.Close()
+		os.Remove(s.f.Name())
+		s.f = nil
+	}
+}
+
+// wsDir parses one direction's frames from the bytes the relay copies,
+// streaming each payload.
+type wsDir struct {
+	rec     *wsRec
+	dir     int
+	hdr     []byte // the next frame's header until it is whole
+	left    uint64 // payload bytes of the current frame still to come
+	masked  bool
+	key     [4]byte
+	off     int
+	fin     bool
+	op      byte
+	msgOp   byte
+	msgComp bool
+	msg     *spill // the message being assembled
+	cur     *spill // where the current frame's payload goes
+	infl    *inflater
+	buf     []byte
+}
+
+func (d *wsDir) Write(b []byte) (int, error) {
+	n := len(b)
+	for len(b) > 0 {
+		if d.left == 0 {
+			b = b[d.header(b):]
+			continue
 		}
-		ln, h = uint64(binary.BigEndian.Uint16(b[2:])), 4
-	case 127:
-		if len(b) < 10 {
-			return 0
-		}
-		ln, h = binary.BigEndian.Uint64(b[2:]), 10
-	}
-	// shortcut: a frame is buffered whole; frames over 1 GB stop the record (not the relay).
-	if ln > 1<<30 {
-		d.broken = true
-		return 0
-	}
-	var key []byte
-	if masked {
-		if len(b) < h+4 {
-			return 0
-		}
-		key, h = b[h:h+4], h+4
-	}
-	if uint64(len(b)-h) < ln {
-		return 0
-	}
-	payload := make([]byte, ln)
-	copy(payload, b[h:])
-	for i := range payload {
-		if masked {
-			payload[i] ^= key[i%4]
-		}
-	}
-	if op >= 8 {
-		d.rec.save(d.dir, op, payload)
-		return h + int(ln)
-	}
-	if op != 0 {
-		d.msgOp, d.msgComp, d.msg = op, rsv1, nil
-	}
-	d.msg = append(d.msg, payload...)
-	if fin {
-		msg := d.msg
-		d.msg = nil
-		if d.msgComp && d.infl != nil {
-			if out, err := d.infl.inflate(msg); err == nil {
-				msg = out
+		k := int(min(d.left, uint64(len(b))))
+		// b is the relay's buffer: unmask a copy.
+		p := append(d.buf[:0], b[:k]...)
+		if d.masked {
+			for i := range p {
+				p[i] ^= d.key[(d.off+i)&3]
 			}
 		}
-		d.rec.save(d.dir, d.msgOp, msg)
+		d.buf, d.off, d.left, b = p, d.off+k, d.left-uint64(k), b[k:]
+		d.cur.Write(p)
+		if d.left == 0 {
+			d.end()
+		}
 	}
-	return h + int(ln)
+	return n, nil
+}
+
+// header takes header bytes from b and returns how many; once the header is
+// whole the frame starts.
+func (d *wsDir) header(b []byte) int {
+	k := min(len(b), 14-len(d.hdr))
+	d.hdr = append(d.hdr, b[:k]...)
+	h := d.hdr
+	need, i := 2, 2
+	if len(h) >= 2 {
+		switch h[1] & 0x7f {
+		case 126:
+			i = 4
+		case 127:
+			i = 10
+		}
+		need = i
+		if h[1]&0x80 != 0 {
+			need += 4
+		}
+	}
+	if len(h) < need {
+		return k
+	}
+	used := k - (len(h) - need)
+	rsv1 := h[0]&0x40 != 0
+	d.fin, d.op, d.masked = h[0]&0x80 != 0, h[0]&0x0f, h[1]&0x80 != 0
+	d.left = uint64(h[1] & 0x7f)
+	switch i {
+	case 4:
+		d.left = uint64(binary.BigEndian.Uint16(h[2:]))
+	case 10:
+		d.left = binary.BigEndian.Uint64(h[2:])
+	}
+	if d.masked {
+		copy(d.key[:], h[i:])
+	}
+	d.hdr, d.off = d.hdr[:0], 0
+	if d.op >= 8 {
+		d.cur = d.rec.spill()
+	} else {
+		if d.op != 0 {
+			if d.msg != nil {
+				d.msg.free()
+			}
+			d.msg, d.msgOp, d.msgComp = nil, d.op, rsv1
+		}
+		if d.msg == nil {
+			d.msg = d.rec.spill()
+		}
+		d.cur = d.msg
+	}
+	if d.left == 0 {
+		d.end()
+	}
+	return used
+}
+
+// end handles a frame whose payload has all been read.
+func (d *wsDir) end() {
+	if d.op >= 8 {
+		d.rec.save(d.dir, d.op, d.cur)
+		return
+	}
+	if !d.fin {
+		return
+	}
+	m := d.msg
+	d.msg = nil
+	if d.msgComp && d.infl != nil {
+		out := d.rec.spill()
+		if d.infl.inflate(m.reader(), out) == nil {
+			m.free()
+			m = out
+		} else {
+			out.free()
+		}
+	}
+	d.rec.save(d.dir, d.msgOp, m)
 }
 
 // inflater decodes permessage-deflate in order, keeping the last 32 KB as
@@ -202,30 +296,38 @@ type inflater struct {
 	noTakeover bool
 	window     []byte
 	fr         io.ReadCloser
+	buf        []byte
 }
 
 var deflateTail = []byte{0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff}
 
-func (f *inflater) inflate(p []byte) ([]byte, error) {
+func (f *inflater) inflate(in io.Reader, out io.Writer) error {
 	if f.noTakeover {
-		f.window = nil
+		f.window = f.window[:0]
 	}
-	in := io.MultiReader(bytes.NewReader(p), bytes.NewReader(deflateTail))
+	r := io.MultiReader(in, bytes.NewReader(deflateTail))
 	if f.fr == nil {
-		f.fr = flate.NewReaderDict(in, f.window)
+		f.fr, f.buf = flate.NewReaderDict(r, f.window), make([]byte, 32<<10)
 	} else {
-		f.fr.(flate.Resetter).Reset(in, f.window)
+		f.fr.(flate.Resetter).Reset(r, f.window) // copies the dictionary
 	}
-	out, err := io.ReadAll(f.fr)
-	f.window = append(f.window, out...)
+	_, err := io.CopyBuffer(io.MultiWriter(out, f), f.fr, f.buf)
+	return err
+}
+
+// Write keeps the last 32 KB of the output.
+func (f *inflater) Write(b []byte) (int, error) {
+	f.window = append(f.window, b...)
 	if len(f.window) > 32768 {
-		f.window = append([]byte(nil), f.window[len(f.window)-32768:]...)
+		f.window = f.window[:copy(f.window, f.window[len(f.window)-32768:])]
 	}
-	return out, err
+	return len(b), nil
 }
 
 var opNames = map[int]string{0: "cont", 1: "text", 2: "binary", 8: "close", 9: "ping", 10: "pong"}
 
+// showWS prints one line per frame, reading each payload as a stream and
+// keeping only the first max characters of the output.
 func showWS(db *sql.DB, dir string, r *row, max int) error {
 	if r.kind != "ws" {
 		return usage("request %d is not a WebSocket: px ls --ws", r.id)
@@ -234,53 +336,103 @@ func showWS(db *sql.DB, dir string, r *row, max int) error {
 	if err != nil {
 		return err
 	}
-	type frame struct {
-		n, t       int64
-		dir, op, l int
-		payload    []byte
-		hash       string
+	defer rows.Close()
+	var out strings.Builder
+	total, frames := 0, 0
+	add := func(s string) {
+		if total <= max {
+			out.WriteString(s)
+		}
+		total += utf8.RuneCountInString(s)
 	}
-	var frames []frame
 	for rows.Next() {
-		var f frame
-		if err := rows.Scan(&f.n, &f.dir, &f.t, &f.op, &f.l, &f.payload, &f.hash); err != nil {
-			rows.Close()
+		var n, t, l int64
+		var d, op int
+		var payload []byte
+		var hash string
+		if err := rows.Scan(&n, &d, &t, &op, &l, &payload, &hash); err != nil {
 			return err
 		}
-		frames = append(frames, f)
-	}
-	rows.Close()
-	var out strings.Builder
-	for _, f := range frames {
-		if f.hash != "" {
-			if rc, err := openBody(dir, f.hash); err == nil {
-				f.payload, _ = io.ReadAll(rc)
-				rc.Close()
-			}
-		}
+		frames++
 		arrow := ">"
-		if f.dir == 1 {
+		if d == 1 {
 			arrow = "<"
 		}
-		op := opNames[f.op]
-		if op == "" {
-			op = fmt.Sprint(f.op)
+		name := opNames[op]
+		if name == "" {
+			name = fmt.Sprint(op)
 		}
-		text := ""
+		add(fmt.Sprintf("%d  %s  +%.3fs  %s  %d  ", n, arrow, float64(t)/1000, name, l))
 		switch {
-		case f.op == 8 && len(f.payload) >= 2:
-			text = fmt.Sprintf("%d %s", binary.BigEndian.Uint16(f.payload), f.payload[2:])
-		case isText(f.payload):
-			text = strings.NewReplacer("\n", `\n`, "\r", `\r`).Replace(string(f.payload))
+		case hash != "":
+			if err := streamText(dir, hash, l, add); err != nil {
+				return err
+			}
+		case op == 8 && len(payload) >= 2:
+			add(fmt.Sprintf("%d %s", binary.BigEndian.Uint16(payload), payload[2:]))
+		case isText(payload):
+			add(escapeLine(string(payload)))
 		default:
-			sum := sha256.Sum256(f.payload)
-			text = fmt.Sprintf("[binary %s bytes, sha256 %x]", comma(len(f.payload)), sum)
+			add(fmt.Sprintf("[binary %s bytes, sha256 %x]", comma(len(payload)), sha256.Sum256(payload)))
 		}
-		fmt.Fprintf(&out, "%d  %s  +%.3fs  %s  %d  %s\n", f.n, arrow, float64(f.t)/1000, op, f.l, text)
+		add("\n")
 	}
-	if len(frames) == 0 {
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if frames == 0 {
 		note("0 frames")
 	}
-	stdout.printf("%s", cutBlock(out.String(), max))
+	s := out.String()
+	if total > max {
+		s = s[:runeOffset(s, max)] + fmt.Sprintf("…+%s chars: --max %d\n", comma(total-max), total)
+	}
+	stdout.printf("%s", s)
 	return nil
+}
+
+var escapeLine = strings.NewReplacer("\n", `\n`, "\r", `\r`).Replace
+
+// streamText adds a stored payload as text, a chunk at a time, or a binary
+// summary when its first 8 KB aren't text.
+func streamText(dir, hash string, l int64, add func(string)) error {
+	rc, err := openBody(dir, hash)
+	if err != nil {
+		add("[payload missing: " + err.Error() + "]")
+		return nil
+	}
+	defer rc.Close()
+	br := bufio.NewReaderSize(rc, 64<<10)
+	head, err := br.Peek(8192)
+	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+		return err
+	}
+	if !isText(head) {
+		add(fmt.Sprintf("[binary %s bytes, sha256 %s]", comma(int(l)), hash))
+		return nil
+	}
+	buf := make([]byte, 64<<10)
+	carry := 0
+	for {
+		k, err := br.Read(buf[carry:])
+		k += carry
+		// A chunk may end inside a rune: carry its start to the next read.
+		end := k
+		for i := k - 1; err == nil && i >= 0 && i >= k-utf8.UTFMax; i-- {
+			if utf8.RuneStart(buf[i]) {
+				if !utf8.FullRune(buf[i:k]) {
+					end = i
+				}
+				break
+			}
+		}
+		add(escapeLine(string(buf[:end])))
+		carry = copy(buf, buf[end:k])
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }

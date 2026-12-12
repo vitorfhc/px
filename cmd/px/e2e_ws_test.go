@@ -22,8 +22,9 @@ func TestWebSocket(t *testing.T) {
 			return
 		}
 		defer c.CloseNow()
+		c.SetReadLimit(64 << 20)
 		ctx := r.Context()
-		for i := 0; i < 100; i++ {
+		for i := 0; i < 101; i++ {
 			typ, msg, err := c.Read(ctx)
 			if err != nil {
 				return
@@ -41,6 +42,7 @@ func TestWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetReadLimit(64 << 20)
 	if !strings.Contains(resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") {
 		t.Fatalf("no permessage-deflate: %v", resp.Header)
 	}
@@ -60,6 +62,14 @@ func TestWebSocket(t *testing.T) {
 		if err != nil || gt != typ || !bytes.Equal(got, append([]byte("re: "), msg(i)...)) {
 			t.Fatalf("echo %d: %v %q", i, err, got)
 		}
+	}
+	// 6 MB, compressed with context takeover: past 4 MB a payload streams through a file.
+	big := strings.Repeat("big message over the spill size ", 6<<20/32)
+	if err := c.Write(ctx, websocket.MessageText, []byte(big)); err != nil {
+		t.Fatal(err)
+	}
+	if _, got, err := c.Read(ctx); err != nil || string(got) != "re: "+big {
+		t.Fatalf("big echo: %v, %d bytes", err, len(got))
 	}
 	c.Read(ctx) // the server's close
 	c.CloseNow()
@@ -81,6 +91,9 @@ func TestWebSocket(t *testing.T) {
 		if in[1] != "<" || in[3] != op || !strings.Contains(lines[2*i+1], "re: "+string(msg(i))) {
 			t.Errorf("frame %d in: %s", 2*i+1, lines[2*i+1])
 		}
+	}
+	if !strings.HasSuffix(lines[200], "  text  6291456  "+big) || !strings.HasSuffix(lines[201], "  text  6291460  re: "+big) {
+		t.Errorf("big frames: %.100s / %.100s", lines[200], lines[201])
 	}
 	if !strings.Contains(out, "close  ") || !strings.Contains(out, "1000 bye") {
 		t.Errorf("no close frame:\n%s", lines[len(lines)-1])
