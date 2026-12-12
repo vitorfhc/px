@@ -172,8 +172,11 @@ func TestStartStopPs(t *testing.T) {
 		t.Errorf("start printed:\n%s", out)
 	}
 	defer p.px("stop", "acme")
-	if again := p.pxOK("start", "acme"); strings.Split(again, "\n")[0] != strings.Split(out, "\n")[0] {
-		t.Errorf("second start printed:\n%s", again)
+	// Joining says the running daemon's mirror state, and which flags wait for its next start.
+	again, errs, _ := p.px("start", "acme", "--port", "1")
+	if strings.Split(again, "\n")[0] != strings.Split(out, "\n")[0] || !strings.Contains(again, "mirror: off") ||
+		!strings.Contains(errs, "apply when it next starts") {
+		t.Errorf("second start printed:\n%s%s", again, errs)
 	}
 	ps := p.pxOK("ps")
 	if !strings.Contains(ps, "acme  running  "+strconv.Itoa(port)) {

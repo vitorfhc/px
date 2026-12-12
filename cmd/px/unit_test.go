@@ -50,6 +50,14 @@ func TestOutputBudget(t *testing.T) {
 	if buf.String() != "0123456789\n0123456789\n" || o.more != 11 {
 		t.Errorf("budget: %q more=%d", buf.String(), o.more)
 	}
+	// The budget counts characters, not bytes.
+	buf.Reset()
+	o = &output{w: bufio.NewWriter(&buf), budget: 25}
+	o.printf("ééééééééé\nééééééééé\nééééééééé\n")
+	o.w.Flush()
+	if buf.String() != "ééééééééé\nééééééééé\n" || o.more != 10 {
+		t.Errorf("budget in characters: %q more=%d", buf.String(), o.more)
+	}
 }
 
 func TestParseSSE(t *testing.T) {

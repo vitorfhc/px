@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +47,16 @@ func TestMirror(t *testing.T) {
 		"/v.js?n=1":          {"application/javascript", strings.Repeat("x=1;", 1<<20)},
 		"/v.js?n=2":          {"application/javascript", "x=2;"},
 	}
+	var pLoads atomic.Int32
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI == "/p" { // the second version has one inline script fewer
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, "<html><script>var one=1;</script>")
+			if pLoads.Add(1) == 1 {
+				io.WriteString(w, "<script>var two=2;</script>")
+			}
+			return
+		}
 		f, ok := files[r.RequestURI]
 		if !ok {
 			http.NotFound(w, r)
@@ -234,5 +244,23 @@ func TestMirror(t *testing.T) {
 	}
 	if b := read(host + "/v.js"); b != "x = 2;\n" {
 		t.Errorf("v.js holds an older version (%d bytes)", len(b))
+	}
+
+	// A newer page with fewer inline scripts empties the extra one.
+	two := filepath.Join(dir, host, "p.inline-2.js")
+	get(site+"/p", "document", "")
+	deadline = time.Now().Add(20 * time.Second)
+	for b, err := os.ReadFile(two); time.Now().Before(deadline) && (err != nil || len(b) == 0); b, err = os.ReadFile(two) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	get(site+"/p", "document", "")
+	for b, _ := os.ReadFile(two); time.Now().Before(deadline) && len(b) != 0; b, _ = os.ReadFile(two) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if b := read(host + "/p.inline-2.js"); b != "" {
+		t.Errorf("p.inline-2.js kept the older page's script: %q", b)
+	}
+	if b := read(host + "/p.inline-1.js"); b != "var one = 1;\n" {
+		t.Errorf("p.inline-1.js: %q", b)
 	}
 }

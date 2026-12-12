@@ -316,6 +316,9 @@ func TestFailureTrailersDuplex(t *testing.T) {
 		if resp.Trailer.Get("X-Sum") != "42" {
 			t.Errorf("h2=%v trailer: %v", h2, resp.Trailer)
 		}
+		if h := p.pxOK("show", p.lastID(), "--resp", "--header", "x-sum"); h != "X-Sum: 42\n" {
+			t.Errorf("h2=%v stored trailer: %q", h2, h)
+		}
 	}
 
 	// h2 full duplex: the server echoes each line as it arrives.

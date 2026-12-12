@@ -70,7 +70,7 @@ const mirrorReadme = `# px mirror of instance %s
 The JS and HTML px saw, formatted, in a git repo that keeps every version.
 - Folder: the host, lowercased, characters outside a-z 0-9 . - as _, plus _PORT unless 80 or 443.
 - File: the URL path without its query; .js or .html is added unless it ends in .js/.mjs or .html/.htm; a path ending in / is index.js or index.html.
-- NAME.inline-N.js is page NAME's Nth inline script. HTML is mirrored only when a browser loaded it as a page or iframe.
+- NAME.inline-N.js is page NAME's Nth inline script, empty once the page has fewer. HTML is mirrored only when a browser loaded it as a page or iframe.
 - Old versions: git log --oneline -5 -- FILE, then git show COMMIT:FILE (a checkout would leave an old file looking current).
 - The requests behind a file: px -i %s static info FILE
 - Long minified lines: rg -o '.{0,80}X.{0,80}' FILE
@@ -177,6 +177,9 @@ func (m *mirror) process(j mirrorJob) {
 	m.mu.Lock()
 	key := j.url + "\x00" + j.hash
 	dup := m.seen[key] || ok && m.cur[path] == j.hash
+	if len(m.seen) >= 100000 { // it only saves work; URLs with cache-busting queries would grow it forever
+		m.seen = map[string]bool{}
+	}
 	m.seen[key] = true
 	m.mu.Unlock()
 	if dup {
@@ -199,28 +202,43 @@ func (m *mirror) process(j mirrorJob) {
 		m.skip(err.Error(), j)
 		return
 	}
-	files := []string{path}
+	files := map[string]string{path: j.hash} // file -> the body hash it now holds
 	if !j.js {
 		base := strings.TrimSuffix(strings.TrimSuffix(path, ".html"), ".htm")
-		for i, s := range inlineScripts(body) {
+		scripts := inlineScripts(body)
+		for i, s := range scripts {
 			p := fmt.Sprintf("%s.inline-%d.js", base, i+1)
 			if len(filepath.Base(p)) > 255 || m.write(p, m.format("js", s)) != nil {
 				m.skip("inline script "+strconv.Itoa(i+1)+" not written", j)
 				continue
 			}
-			files = append(files, p)
+			files[p] = j.hash
+		}
+		// An older version had more: empty those, so no stale script looks current.
+		for i := len(scripts) + 1; ; i++ {
+			p := fmt.Sprintf("%s.inline-%d.js", base, i)
+			m.mu.Lock()
+			h, had := m.cur[p]
+			m.mu.Unlock()
+			if !had {
+				break
+			}
+			if h != "" && m.write(p, nil) == nil {
+				files[p] = ""
+			}
 		}
 	}
 	m.mu.Lock()
-	m.cur[path] = j.hash
+	for f, h := range files {
+		m.cur[f] = h
+	}
 	m.mu.Unlock()
-	for _, f := range files {
-		f := f
+	for f, h := range files {
 		m.w.add(func(tx *sql.Tx) error {
-			_, err := tx.Exec(`INSERT OR REPLACE INTO static_files(path,url,req_id,hash) VALUES(?,?,?,?)`, f, j.url, j.id, j.hash)
+			_, err := tx.Exec(`INSERT OR REPLACE INTO static_files(path,url,req_id,hash) VALUES(?,?,?,?)`, f, j.url, j.id, h)
 			return err
 		}, nil)
-		m.changes <- change{path: f, id: j.id, hash: j.hash}
+		m.changes <- change{path: f, id: j.id, hash: h}
 	}
 }
 

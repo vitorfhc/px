@@ -17,8 +17,8 @@ const budget = 10000
 type output struct {
 	w      *bufio.Writer
 	budget int    // 0: no budget
-	n      int    // bytes written
-	more   int    // bytes dropped
+	n      int    // characters written
+	more   int    // characters dropped
 	line   []byte // the partial line
 	hint   string // the flag that gets the rest; default --max TOTAL
 }
@@ -41,11 +41,12 @@ func (o *output) Write(p []byte) (int, error) {
 }
 
 func (o *output) emit() {
-	if o.more == 0 && (o.budget == 0 || o.n+len(o.line) <= o.budget) {
+	n := utf8.RuneCount(o.line)
+	if o.more == 0 && (o.budget == 0 || o.n+n <= o.budget) {
 		o.w.Write(o.line)
-		o.n += len(o.line)
+		o.n += n
 	} else {
-		o.more += len(o.line)
+		o.more += n
 	}
 	o.line = o.line[:0]
 }

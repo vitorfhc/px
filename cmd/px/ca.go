@@ -220,6 +220,9 @@ func (a *authority) leaf(name string) (*tls.Certificate, error) {
 		return nil, err
 	}
 	c := &tls.Certificate{Certificate: [][]byte{der, a.cert.Raw}, PrivateKey: a.leafKey}
+	if len(a.leaves) >= 10000 { // names come from clients' SNI: a scan could grow it forever
+		a.leaves = map[string]*tls.Certificate{}
+	}
 	a.leaves[name] = c
 	return c, nil
 }

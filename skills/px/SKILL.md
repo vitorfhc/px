@@ -129,7 +129,7 @@ The layout, also in the folder's README.md, is `DIR/<host>/<path>`:
   unless the port is 80 or 443; the query is dropped;
 - JS ends in `.js` or `.mjs` and HTML in `.html` or `.htm`, else that is
   added; a path ending in `/` is `index.js` or `index.html`;
-- inline scripts are `<page>.inline-N.js`.
+- inline scripts are `<page>.inline-N.js` (empty once the page has fewer).
 
 Every version is a commit. Read old ones with `git show`, since a checkout
 would leave an old file looking current:

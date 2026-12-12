@@ -290,7 +290,7 @@ static/
   - JS keeps its name if it ends in `.js` or `.mjs`; otherwise `.js` is added.
   - HTML keeps its name if it ends in `.html` or `.htm`; otherwise `.html` is added.
   - A path ending in `/` becomes `index.js` or `index.html` in that folder.
-  - An inline script takes the page's file name with `.inline-N.js` in place of its extension, N counting from 1 in document order.
+  - An inline script takes the page's file name with `.inline-N.js` in place of its extension, N counting from 1 in document order. When a newer version of the page has fewer, the extra files are emptied, so no stale script looks current.
 - **Same file:** the same path with a different query maps to the same file, and a new body is a new version.
 - **No collisions by design:** every file ends in `.js` or `.html`, so a page at `/a` (`a.html`) and a script at `/a/b.js` (`a/b.js`) don't collide. Paths that differ only in case share one file on macOS; that's accepted.
 - **`README.md`** is written once, when the mirror is created, in at most ten lines, for an agent that finds the folder before it knows px:

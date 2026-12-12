@@ -36,8 +36,9 @@ func home() string {
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 type instCfg struct {
-	Port   int    `json:"port"`
-	Mirror string `json:"mirror,omitempty"`
+	Port     int    `json:"port"`
+	Mirror   string `json:"mirror,omitempty"`
+	NoMirror bool   `json:"no_mirror,omitempty"` // the last run's --no-mirror
 }
 
 type instance struct {
@@ -274,7 +275,7 @@ func serve(name string, port int, portSet, noMirror bool, mirrorDir string) erro
 	if err != nil {
 		return err
 	}
-	in.cfg.Port = ln.Addr().(*net.TCPAddr).Port
+	in.cfg.Port, in.cfg.NoMirror = ln.Addr().(*net.TCPAddr).Port, noMirror
 	if err := in.save(); err != nil {
 		return err
 	}
@@ -338,7 +339,10 @@ func setupStart(fs *flag.FlagSet) func([]string) error {
 			in = old
 		}
 		if pid, ok := in.pid(); ok {
-			printStarted(in, pid, *noMirror)
+			if isSet(fs, "port") || *noMirror || *mirror != "" {
+				note("instance %s is already running: --port, --no-mirror and --mirror apply when it next starts", name)
+			}
+			printStarted(in, pid)
 			return nil
 		}
 		if err := os.MkdirAll(in.dir, 0700); err != nil {
@@ -391,7 +395,7 @@ func setupStart(fs *flag.FlagSet) func([]string) error {
 				continue
 			}
 			if pid, ok := now.pid(); ok && answers(name, now.cfg.Port) {
-				printStarted(now, pid, *noMirror)
+				printStarted(now, pid)
 				return nil
 			}
 		}
@@ -417,9 +421,9 @@ func lastLine(path string) string {
 	return strings.TrimPrefix(lines[len(lines)-1], "px: ")
 }
 
-func printStarted(in *instance, pid int, noMirror bool) {
+func printStarted(in *instance, pid int) {
 	stdout.printf("instance %s on 127.0.0.1:%d, pid %d\n", in.name, in.cfg.Port, pid)
-	if noMirror {
+	if in.cfg.NoMirror {
 		stdout.printf("mirror: off\n")
 	} else {
 		stdout.printf("mirror: %s\n", in.mirrorDir())

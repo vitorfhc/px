@@ -232,6 +232,14 @@ func (w *writer) respond(id int64, status int, headers string, ttfb int64, ctype
 	}, nil)
 }
 
+// trailers adds the response trailers after the response headers.
+func (w *writer) trailers(id int64, raw string) {
+	w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE headers SET raw=raw||? WHERE k=?`, raw, id*2+1)
+		return err
+	}, nil)
+}
+
 // finish records the final state and stamps seq; after runs once committed.
 func (w *writer) finish(r row, times string, after func()) {
 	w.add(func(tx *sql.Tx) error {

@@ -625,6 +625,9 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 			h.Add(http.TrailerPrefix+k, v)
 		}
 	}
+	if raw := headerText("", resp.Trailer); raw != "" {
+		p.w.trailers(id, raw)
+	}
 	// An h2 stream with a Content-Length may close, and cancel the context,
 	// as soon as its last byte is written, so a full copy is done regardless.
 	switch {

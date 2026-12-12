@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -131,7 +132,7 @@ func TestWorstCaseOutput(t *testing.T) {
 	check := func(args []string) {
 		key := strings.Join(args, " ")
 		out, errs := run(args...)
-		if len(out) > budget {
+		if utf8.RuneCountInString(out) > budget {
 			t.Errorf("px %s: %d chars on stdout", key, len(out))
 		}
 		if lists[key] && strings.Count(out, "\n") != 20 {
