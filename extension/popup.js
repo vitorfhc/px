@@ -14,10 +14,11 @@ async function check(port) {
 }
 
 chrome.storage.local.get(["on", "port", "label"]).then((s) => {
-  s = { on: false, port: 8090, label: "chrome", ...s };
+  s = { on: true, port: 8090, label: "chrome", ...s };
   $("label").value = s.label;
   $("port").value = s.port;
   $("on").checked = s.on;
+  onNote();
   check(s.port);
 });
 
@@ -35,4 +36,7 @@ $("port").oninput = () => {
   chrome.storage.local.set({ port });
   check(port);
 };
-$("on").onchange = () => chrome.storage.local.set({ on: $("on").checked });
+const onNote = () => ($("on-note").textContent = $("on").checked
+  ? "Every request from this Chrome profile goes through px. Untick to browse directly."
+  : "Off: this profile browses directly and px sees nothing.");
+$("on").onchange = () => { onNote(); chrome.storage.local.set({ on: $("on").checked }); };

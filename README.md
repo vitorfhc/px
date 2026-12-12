@@ -182,7 +182,7 @@ a label.
 1. Open `chrome://extensions`, turn on Developer mode, click **Load unpacked**
    and pick the `extension/` folder of your clone.
 2. In its popup, set the port `px ps` shows and a label (default `chrome`),
-   then switch it on. The popup names the instance answering on that port, and
+   check that "px is on" is ticked (it is by default). The popup names the instance answering on that port, and
    the badge shows `ON`.
 
 One profile serves one target. Disable Caido's extension in a px profile, since

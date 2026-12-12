@@ -1,5 +1,5 @@
 // On sends every request through px at 127.0.0.1:PORT; off clears the setting.
-const defaults = { on: false, port: 8090, label: "chrome" };
+const defaults = { on: true, port: 8090, label: "chrome" };
 const settings = async () => ({ ...defaults, ...(await chrome.storage.local.get(["on", "port", "label"])) });
 
 async function apply() {
