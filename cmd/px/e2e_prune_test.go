@@ -27,16 +27,16 @@ func TestPrune(t *testing.T) {
 		resp.Body.Close()
 	}
 	p.lastID()
-	if _, errs, code := p.px("prune", "-i", "t", "--path", "old"); code != 2 || !strings.Contains(errs, "is running: px stop t") {
-		t.Fatalf("prune on a running instance: exit %d %s", code, errs)
+	if _, errs, code := p.px("prune", "-t", "t", "--path", "old"); code != 2 || !strings.Contains(errs, "px is running: px stop, prune, then px start") {
+		t.Fatalf("prune while px runs: exit %d %s", code, errs)
 	}
 	p.stop()
-	if _, _, code := p.px("prune", "-i", "t"); code != 2 {
+	if _, _, code := p.px("prune", "-t", "t"); code != 2 {
 		t.Fatalf("prune without --before or a filter: exit %d", code)
 	}
 	bodies := func() int {
 		n := 0
-		filepath.Walk(filepath.Join(p.home, "instances", "t", "bodies"), func(_ string, i os.FileInfo, _ error) error {
+		filepath.Walk(filepath.Join(p.home, "targets", "t", "bodies"), func(_ string, i os.FileInfo, _ error) error {
 			if i != nil && !i.IsDir() {
 				n++
 			}
@@ -45,19 +45,19 @@ func TestPrune(t *testing.T) {
 		return n
 	}
 	before := bodies()
-	out := p.pxOK("prune", "-i", "t", "--path", "old", "--dry-run")
+	out := p.pxOK("prune", "-t", "t", "--path", "old", "--dry-run")
 	if !strings.Contains(out, "would delete 1 requests, 2 header sets") || bodies() != before {
 		t.Fatalf("dry run: %s (%d bodies, was %d)", out, bodies(), before)
 	}
-	out = p.pxOK("prune", "-i", "t", "--path", "old")
+	out = p.pxOK("prune", "-t", "t", "--path", "old")
 	if !strings.Contains(out, "deleted 1 requests, 2 header sets") || !strings.Contains(out, "in 1 body files") || bodies() != before-1 {
 		t.Fatalf("prune: %s (%d bodies, was %d)", out, bodies(), before)
 	}
-	if out := p.pxOK("prune", "-i", "t", "--before", "1h"); !strings.Contains(out, "deleted 0 requests") {
+	if out := p.pxOK("prune", "-t", "t", "--before", "1h"); !strings.Contains(out, "deleted 0 requests") {
 		t.Fatalf("prune --before 1h: %s", out)
 	}
 	// While prune holds the lock, nothing reads the last daemon's pid as running.
-	lock := filepath.Join(p.home, "instances", "t", "lock")
+	lock := filepath.Join(p.home, "lock")
 	if b, _ := os.ReadFile(lock); len(b) != 0 {
 		t.Fatalf("lock after prune: %q", b)
 	}
@@ -68,10 +68,10 @@ func TestPrune(t *testing.T) {
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	if _, errs, code := p.px("stop", "t"); code != 0 || !strings.Contains(errs, "is not running") {
+	if _, errs, code := p.px("stop"); code != 0 || !strings.Contains(errs, "px is not running") {
 		t.Errorf("stop during prune: exit %d %s", code, errs)
 	}
-	if _, errs, code := p.px("start", "t"); code != 2 || !strings.Contains(errs, "px prune is working on instance t") {
+	if _, errs, code := p.px("start", "--port", "0"); code != 2 || !strings.Contains(errs, "px prune is working: start px when it ends") {
 		t.Errorf("start during prune: exit %d %s", code, errs)
 	}
 	lf.Close()

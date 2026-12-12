@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,59 +32,37 @@ func home() string {
 	return h
 }
 
-var nameRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+// defaultPort is px's one port; --port is for tests and clashes.
+const defaultPort = 8090
 
-type instCfg struct {
-	Port     int    `json:"port"`
-	Mirror   string `json:"mirror,omitempty"`
-	NoMirror bool   `json:"no_mirror,omitempty"` // the last run's --no-mirror
+// daemonCfg is px.json: what the last px serve ran with.
+type daemonCfg struct {
+	Port     int  `json:"port"`
+	NoMirror bool `json:"no_mirror,omitempty"`
 }
 
-type instance struct {
-	name, dir string
-	cfg       instCfg
-}
-
-func instDir(name string) string { return filepath.Join(home(), "instances", name) }
-
-func checkName(name string) error {
-	if !nameRE.MatchString(name) || name == "." || name == ".." {
-		return usage("bad instance name %q: use [A-Za-z0-9._-]+", name)
+func loadDaemon() daemonCfg {
+	c := daemonCfg{}
+	if b, err := os.ReadFile(filepath.Join(home(), "px.json")); err == nil {
+		json.Unmarshal(b, &c)
 	}
-	return nil
+	if c.Port == 0 {
+		c.Port = defaultPort
+	}
+	return c
 }
 
-func loadInstance(name string) (*instance, error) {
-	if err := checkName(name); err != nil {
-		return nil, err
-	}
-	in := &instance{name: name, dir: instDir(name)}
-	b, err := os.ReadFile(filepath.Join(in.dir, "instance.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, usage("no instance %s: px start %s", name, name)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return in, json.Unmarshal(b, &in.cfg)
+func (c daemonCfg) save() error {
+	b, _ := json.MarshalIndent(c, "", "  ")
+	return writeFile(filepath.Join(home(), "px.json"), append(b, '\n'), 0600)
 }
 
-func (in *instance) save() error {
-	b, _ := json.MarshalIndent(in.cfg, "", "  ")
-	return writeFile(filepath.Join(in.dir, "instance.json"), append(b, '\n'), 0600)
-}
+func lockPath() string { return filepath.Join(home(), "lock") }
 
-func (in *instance) mirrorDir() string {
-	if in.cfg.Mirror != "" {
-		return in.cfg.Mirror
-	}
-	return filepath.Join(in.dir, "static")
-}
-
-// pid returns the daemon's pid when one holds the instance's lock. px prune
-// holds it with the file emptied, which reads as not running.
-func (in *instance) pid() (int, bool) {
-	f, err := os.Open(filepath.Join(in.dir, "lock"))
+// lockPid returns the pid in a lock file while a process holds it. px prune
+// holds the daemon's lock with the file emptied, which reads as not running.
+func lockPid(path string) (int, bool) {
+	f, err := os.Open(path)
 	if err != nil {
 		return 0, false
 	}
@@ -100,273 +77,237 @@ func (in *instance) pid() (int, bool) {
 	return pid, pid > 0
 }
 
-func listInstances() []*instance {
-	entries, _ := os.ReadDir(filepath.Join(home(), "instances"))
-	var list []*instance
-	for _, e := range entries {
-		if in, err := loadInstance(e.Name()); err == nil {
-			list = append(list, in)
-		}
+// daemonPid is the running daemon's pid.
+func daemonPid() (int, bool) { return lockPid(lockPath()) }
+
+// locked reports whether a process holds the lock file at path.
+func locked(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
 	}
-	return list
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+		return true
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
 }
 
-// resolve picks the instance: -i, else PX_INSTANCE, else the only one running.
-// It says which on stderr.
-func resolve() (*instance, error) {
-	name := instFlag
+// resolve picks the target: -t, else PX_TARGET, else the only one. It says
+// which on stderr.
+func resolve() (*target, error) {
+	name := targetFlag
 	if name == "" {
-		name = os.Getenv("PX_INSTANCE")
+		name = os.Getenv("PX_TARGET")
 	}
 	if name == "" {
-		var up, all []string
-		for _, in := range listInstances() {
-			all = append(all, in.name)
-			if _, ok := in.pid(); ok {
-				up = append(up, in.name)
-			}
-		}
-		switch {
-		case len(up) == 1:
-			name = up[0]
-		case len(up) > 1:
-			return nil, usage("several instances are running (%s): add -i NAME", strings.Join(up, ", "))
-		case len(all) > 0:
-			return nil, usage("no instance is running (stopped: %s): add -i NAME, or px start NAME", strings.Join(all, ", "))
+		list := listTargets()
+		switch len(list) {
+		case 0:
+			return nil, usage("no target yet: px target add NAME")
+		case 1:
+			name = list[0].name
 		default:
-			return nil, usage("no instance yet: px start NAME")
+			return nil, usage("several targets (%s): add -t NAME", strings.Join(targetNames(list), ", "))
 		}
 	}
-	in, err := loadInstance(name)
+	tg, err := loadTarget(name)
 	if err != nil {
 		return nil, err
 	}
-	note("instance %s", in.name)
-	return in, nil
+	note("target %s", tg.name)
+	return tg, nil
 }
 
-const serveHelp = `px serve NAME [--port N] [--no-mirror] [--mirror DIR]
+// migrate moves the folders of the px that ran one daemon per instance
+// (~/.px/instances/NAME) to targets of the same name, traffic and mirror kept.
+func migrate() error {
+	old := filepath.Join(home(), "instances")
+	entries, err := os.ReadDir(old)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if lock := filepath.Join(old, e.Name(), "lock"); locked(lock) {
+			// An old px prune holds the lock with the file emptied.
+			if pid, _ := lockPid(lock); pid > 0 {
+				return usage("an old px instance %s is running (pid %d): kill %d, then px start", e.Name(), pid, pid)
+			}
+			return usage("an old px prune is working on instance %s: px start when it ends", e.Name())
+		}
+	}
+	for _, e := range entries {
+		src, name := filepath.Join(old, e.Name()), e.Name()
+		if !e.IsDir() || checkName(name) != nil {
+			log.Printf("migrate: left %s: rename it to 1-64 of [A-Za-z0-9._-], then px stop and px start", src)
+			continue
+		}
+		dst := targetDir(name)
+		if d := diskName(name); d != "" {
+			return usage("can't move %s: target %s exists", src, d)
+		}
+		var ic struct {
+			Mirror string `json:"mirror"`
+		}
+		if b, err := os.ReadFile(filepath.Join(src, "instance.json")); err == nil {
+			json.Unmarshal(b, &ic)
+		}
+		if err := os.MkdirAll(targetsDir(), 0700); err != nil {
+			return err
+		}
+		// target.json first: a folder moves whole, so a crash leaves it in
+		// instances/ for the next start to move.
+		tg := &target{name: name, dir: src, cfg: targetCfg{Mirror: ic.Mirror}}
+		if err := tg.save(); err != nil {
+			return err
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+		os.Remove(filepath.Join(dst, "instance.json"))
+		os.Remove(filepath.Join(dst, "lock"))
+		log.Printf("migrate: instance %s is now target %s (%s)", name, name, dst)
+	}
+	os.Remove(old) // only once empty
+	return nil
+}
 
-Runs instance NAME in the foreground (for launchd, tmux or tests): creates it
-if new, takes its lock (exit 2 if another process holds it), stores leftover
-streams from a crash, then listens on 127.0.0.1. Logs go to stderr.
+const serveHelp = `px serve [--port N] [--no-mirror]
+
+Runs px in the foreground (for launchd, tmux or tests): takes its lock
+(exit 2 if another process holds it), moves folders of the old
+one-daemon-per-instance px to targets, opens every target and stores
+leftover streams from a crash, then listens on 127.0.0.1:8090. Logs go
+to stderr.
 
 Flags:
-  --port N       port (default: the saved one, else the first free from 8090)
+  --port N       port for this run (default 8090); the extension uses 8090
   --no-mirror    don't mirror JS and HTML this run
-  --mirror DIR   keep the mirror in DIR (saved) instead of the instance folder
-  -i NAME        the same as NAME
 
 Examples:
-  px serve acme
-  px serve acme --port 8091 --no-mirror
-  PX_HOME=/tmp/pxh px serve test --port 0
+  px serve
+  px serve --no-mirror
+  PX_HOME=/tmp/pxh px serve --port 8091
 `
 
 func setupServe(fs *flag.FlagSet) func([]string) error {
-	port := fs.Int("port", 0, "")
+	port := fs.Int("port", defaultPort, "")
 	noMirror := fs.Bool("no-mirror", false, "")
-	mirror := fs.String("mirror", "", "")
 	return func(args []string) error {
-		name, err := nameArg(args, "serve")
-		if err != nil {
-			return err
+		if len(args) > 0 {
+			return usage("px serve takes no arguments: targets are added with px target add NAME")
 		}
-		portSet := isSet(fs, "port")
-		return serve(name, *port, portSet, *noMirror, *mirror)
+		return serve(*port, *noMirror)
 	}
 }
 
-// nameArg reads NAME from the arguments or -i.
-func nameArg(args []string, cmd string) (string, error) {
-	if len(args) == 1 {
-		return args[0], checkName(args[0])
-	}
-	if len(args) == 0 && instFlag != "" {
-		return instFlag, checkName(instFlag)
-	}
-	return "", usage("px %s takes one instance name: px %s acme", cmd, cmd)
-}
-
-// takenPorts lists ports saved by other instances.
-func takenPorts(self string) map[int]bool {
-	m := map[int]bool{}
-	for _, in := range listInstances() {
-		if in.name != self {
-			m[in.cfg.Port] = true
-		}
-	}
-	return m
-}
-
-// listen binds the port: --port, else the saved one, else the first from 8090
-// that binds and isn't saved by another instance. A saved port that won't
-// bind is an error: another port could send one target's traffic to another.
-func listen(in *instance, port int, portSet bool) (net.Listener, error) {
-	taken := takenPorts(in.name)
-	if !portSet && in.cfg.Port == 0 {
-		for p := 8090; p < 65536; p++ {
-			if taken[p] {
-				continue
-			}
-			if ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p))); err == nil {
-				return ln, nil
-			}
-		}
-		return nil, usage("no free port from 8090: px start %s --port N", in.name)
-	}
-	if !portSet {
-		port = in.cfg.Port
-	}
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		free := port + 1
-		for ; free < 65536; free++ {
-			if l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(free))); err == nil && !taken[free] {
-				l.Close()
-				break
-			}
-		}
-		return nil, usage("port %d is in use: px start %s --port %d", port, in.name, free)
-	}
-	return ln, nil
-}
-
-func serve(name string, port int, portSet, noMirror bool, mirrorDir string) error {
-	in := &instance{name: name, dir: instDir(name)}
-	if old, err := loadInstance(name); err == nil {
-		in = old
-	}
-	for _, d := range []string{"tmp", "bodies", "exports"} {
-		if err := os.MkdirAll(filepath.Join(in.dir, d), 0700); err != nil {
-			return err
-		}
-	}
-	lf, err := os.OpenFile(filepath.Join(in.dir, "lock"), os.O_RDWR|os.O_CREATE, 0600)
+func serve(port int, noMirror bool) error {
+	lf, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return err
 	}
 	defer lf.Close() // also keeps the lock's file from being collected
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if pid, ok := in.pid(); ok {
-			return usage("instance %s is already running (pid %d)", name, pid)
+		if pid, ok := daemonPid(); ok {
+			return usage("px is already running (pid %d)", pid)
 		}
-		return usage("px prune is working on instance %s: start it when that ends", name)
+		return usage("px prune is working: start px when it ends")
 	}
 	lf.Truncate(0)
 	lf.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
-	if mirrorDir != "" {
-		if in.cfg.Mirror, err = filepath.Abs(mirrorDir); err != nil {
-			return err
-		}
+	// A stop during setup waits for it: no half-moved folder or store.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	// px.json names this run's port from now on, so px env and px start
+	// don't hand out the last run's port while targets open.
+	cfg := daemonCfg{Port: port, NoMirror: noMirror}
+	if err := cfg.save(); err != nil {
+		return err
+	}
+	if err := migrate(); err != nil {
+		return err
 	}
 	ca, err := loadCA()
 	if err != nil {
 		return err
 	}
-	db, err := openWrite(in.dir)
+	rg := newRegistry(noMirror)
+	for _, tg := range listTargets() {
+		// One broken target doesn't stop the others: its requests get 502
+		// with the error, and it opens once fixed.
+		if _, err := rg.get(tg.name); err != nil {
+			log.Printf("target %s: %v", tg.name, err)
+		}
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
-		return err
+		rg.closeAll()
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return usage("port %d is in use: px ps, or px start --port N", port)
+		}
+		return usage("can't listen on 127.0.0.1:%d: %v", port, err)
 	}
-	if err := recoverStore(db, in.dir); err != nil {
-		return err
-	}
-	ln, err := listen(in, port, portSet)
-	if err != nil {
-		return err
-	}
-	in.cfg.Port, in.cfg.NoMirror = ln.Addr().(*net.TCPAddr).Port, noMirror
-	if err := in.save(); err != nil {
-		return err
-	}
-	w, err := newWriter(db)
-	if err != nil {
-		return err
-	}
-	var m *mirror
-	if !noMirror {
-		if m, err = startMirror(in, w, db); err != nil {
+	if cfg.Port == 0 { // --port 0: the system picked it
+		cfg.Port = ln.Addr().(*net.TCPAddr).Port
+		if err := cfg.save(); err != nil {
+			rg.closeAll()
 			return err
 		}
 	}
-	p := newProxy(name, in.cfg.Port, in.dir, ca, w, m)
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	p := newProxy(cfg.Port, ca, rg)
 	p.serve(ln)
-	log.Printf("px %s: instance %s on 127.0.0.1:%d, pid %d", version, name, in.cfg.Port, os.Getpid())
+	log.Printf("px %s on 127.0.0.1:%d, pid %d, targets: %s", version, cfg.Port, os.Getpid(), strings.Join(targetNames(listTargets()), ", "))
 	s := <-sig
 	log.Printf("%v: stopping", s)
 	p.stop()
-	if m != nil {
-		m.stop()
-	}
-	w.close()
-	db.Close()
+	rg.closeAll()
 	log.Printf("stopped")
 	return nil
 }
 
-const startHelp = `px start NAME [--port N] [--no-mirror] [--mirror DIR]
+const startHelp = `px start [--port N] [--no-mirror]
 
-Creates instance NAME if it is new, runs px serve detached (logging to
-px.log), waits until it listens, and prints its name, address, pid, mirror
-folder and the px env line to run. If it already runs, prints the same.
-A saved port that is in use is an error (exit 2), never a silent change.
+Runs px serve detached (logging to ~/.px/px.log), waits until it listens,
+and prints its address, pid, targets and the px env line to run. If px
+already runs, prints the same. One px serves every target on 127.0.0.1:8090;
+px target add NAME adds one, even while px runs.
 
 Flags:
-  --port N       port (default: the saved one, else the first free from 8090)
+  --port N       port for this run (default 8090); the extension uses 8090
   --no-mirror    don't mirror JS and HTML this run
-  --mirror DIR   keep the mirror in DIR (saved) instead of the instance folder
-  -i NAME        the same as NAME
 
 Examples:
-  px start acme
-  px start acme --port 8091
-  px start acme && eval "$(px env -i acme --label me)" && curl https://acme.com/
+  px start
+  px start && px target add acme
+  px start && eval "$(px env -t acme --label me)" && curl https://acme.com/
 `
 
 func setupStart(fs *flag.FlagSet) func([]string) error {
-	port := fs.Int("port", 0, "")
+	port := fs.Int("port", defaultPort, "")
 	noMirror := fs.Bool("no-mirror", false, "")
-	mirror := fs.String("mirror", "", "")
 	return func(args []string) error {
-		name, err := nameArg(args, "start")
-		if err != nil {
-			return err
+		if len(args) > 0 {
+			return usage("px start takes no arguments: targets are added with px target add NAME")
 		}
-		in := &instance{name: name, dir: instDir(name)}
-		if old, err := loadInstance(name); err == nil {
-			in = old
-		}
-		if pid, ok := in.pid(); ok {
-			if isSet(fs, "port") || *noMirror || *mirror != "" {
-				note("instance %s is already running: --port, --no-mirror and --mirror apply when it next starts", name)
+		logPath := filepath.Join(home(), "px.log")
+		if _, ok := daemonPid(); ok {
+			if isSet(fs, "port") || *noMirror {
+				note("px is already running: --port and --no-mirror apply when it next starts")
 			}
-			printStarted(in, pid)
-			return nil
+			return waitUp(nil, logPath) // it may still be opening targets
 		}
-		if err := os.MkdirAll(in.dir, 0700); err != nil {
-			return err
-		}
-		logPath := filepath.Join(in.dir, "px.log")
 		logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			return err
 		}
 		defer logf.Close()
-		sargs := []string{"serve", name}
-		if isSet(fs, "port") {
-			sargs = append(sargs, "--port", strconv.Itoa(*port))
-		}
+		sargs := []string{"serve", "--port", strconv.Itoa(*port)}
 		if *noMirror {
 			sargs = append(sargs, "--no-mirror")
-		}
-		if *mirror != "" {
-			abs, err := filepath.Abs(*mirror)
-			if err != nil {
-				return err
-			}
-			sargs = append(sargs, "--mirror", abs)
 		}
 		exe, err := os.Executable()
 		if err != nil {
@@ -380,39 +321,51 @@ func setupStart(fs *flag.FlagSet) func([]string) error {
 		}
 		exited := make(chan struct{})
 		go func() { cmd.Wait(); close(exited) }()
-		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			select {
-			case <-exited:
-				// Another px start's serve may hold the lock: wait for that one.
-				if _, ok := in.pid(); !ok {
-					return usage("%s", lastLine(logPath))
-				}
-				exited = nil
-			default:
-			}
-			now, err := loadInstance(name)
-			if err != nil {
-				continue
-			}
-			if pid, ok := now.pid(); ok && answers(name, now.cfg.Port) {
-				printStarted(now, pid)
-				return nil
-			}
-		}
-		return usage("instance %s didn't listen within 15s: see %s", name, logPath)
+		return waitUp(exited, logPath)
 	}
 }
 
-// answers reports whether px instance name answers GET / on port.
-func answers(name string, port int) bool {
+// waitUp waits until the px holding the lock answers on the port px.json
+// names, then prints it. exited is the serve this start spawned, or nil if
+// px was already running.
+func waitUp(exited chan struct{}, logPath string) error {
+	running := exited == nil
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		select {
+		case <-exited:
+			// Another px start's serve may hold the lock: wait for that one.
+			if _, ok := daemonPid(); !ok {
+				return usage("%s", lastLine(logPath))
+			}
+			exited = nil
+		default:
+		}
+		pid, ok := daemonPid()
+		if ok {
+			if cfg := loadDaemon(); answers(cfg.Port, pid) {
+				printStarted(cfg, pid)
+				return nil
+			}
+		} else if running {
+			return usage("px stopped meanwhile: see %s, then px start", logPath)
+		}
+	}
+	return usage("px didn't listen within 15s: see %s", logPath)
+}
+
+// answers reports whether the px daemon with this pid answers GET / on port.
+func answers(port, pid int) bool {
 	c := http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
 	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	var v struct{ Instance string }
-	return json.NewDecoder(resp.Body).Decode(&v) == nil && v.Instance == name
+	var v struct {
+		Px  string
+		Pid int
+	}
+	return json.NewDecoder(resp.Body).Decode(&v) == nil && v.Px != "" && v.Pid == pid
 }
 
 func lastLine(path string) string {
@@ -421,72 +374,76 @@ func lastLine(path string) string {
 	return strings.TrimPrefix(lines[len(lines)-1], "px: ")
 }
 
-func printStarted(in *instance, pid int) {
-	stdout.printf("instance %s on 127.0.0.1:%d, pid %d\n", in.name, in.cfg.Port, pid)
-	if in.cfg.NoMirror {
+func printStarted(cfg daemonCfg, pid int) {
+	stdout.printf("px on 127.0.0.1:%d, pid %d\n", cfg.Port, pid)
+	names := targetNames(listTargets())
+	example := "NAME"
+	if len(names) > 0 {
+		stdout.printf("targets: %s\n", strings.Join(names, ", "))
+		example = names[0]
+	} else {
+		stdout.printf("targets: none yet: px target add NAME\n")
+	}
+	if cfg.NoMirror {
 		stdout.printf("mirror: off\n")
 	} else {
-		stdout.printf("mirror: %s\n", in.mirrorDir())
+		stdout.printf("mirror: on (px static ls -t NAME names the folder)\n")
 	}
-	stdout.printf("run: eval \"$(px env -i %s --label me)\"\n", in.name)
+	stdout.printf("run: eval \"$(px env -t %s --label me)\"\n", example)
+	if _, err := os.Stat(filepath.Join(home(), "instances")); err == nil {
+		note("some old instances weren't moved to targets: see %s", filepath.Join(home(), "px.log"))
+	}
 }
 
-const stopHelp = `px stop NAME
+const stopHelp = `px stop
 
-Stops instance NAME: SIGTERM to the process holding its lock, then waits
-for the store to flush. Requests still in flight end as aborted. Chrome
-profiles and other agents share an instance: stop only one you started.
-
-Flags:
-  -i NAME   the same as NAME
+Stops px: SIGTERM to the process holding its lock, then waits for every
+target's store to flush. Requests still in flight end as aborted. This
+stops every target, and Chrome profiles and other agents use px too:
+stop it only if you started it.
 
 Examples:
-  px stop acme
-  px stop acme && px prune -i acme --before 7d && px start acme
-  px ps; px stop acme
+  px stop
+  px stop && px prune -t acme --before 7d && px start
+  px ps; px stop
 `
 
 func setupStop(fs *flag.FlagSet) func([]string) error {
 	return func(args []string) error {
-		name, err := nameArg(args, "stop")
-		if err != nil {
-			return err
+		if len(args) > 0 {
+			return usage("px stop takes no arguments: it stops px, every target with it")
 		}
-		in, err := loadInstance(name)
-		if err != nil {
-			return err
-		}
-		pid, ok := in.pid()
+		pid, ok := daemonPid()
 		if !ok {
-			note("instance %s is not running", name)
+			note("px is not running")
 			return nil
 		}
 		if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-			return fmt.Errorf("stop %s (pid %d): %v", name, pid, err)
+			return fmt.Errorf("stop px (pid %d): %v", pid, err)
 		}
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			if _, ok := in.pid(); !ok {
-				stdout.printf("stopped %s (pid %d)\n", name, pid)
+			if _, ok := daemonPid(); !ok {
+				stdout.printf("stopped px (pid %d)\n", pid)
 				return nil
 			}
 		}
-		return fmt.Errorf("instance %s (pid %d) is still running after 30s", name, pid)
+		return fmt.Errorf("px (pid %d) is still running after 30s", pid)
 	}
 }
 
 const psHelp = `px ps
 
-One line per instance: name, state (running if a process holds its lock),
-port, pid, requests, store size, mirrored files, mirror jobs dropped when
-its queue was full, and the last request time.
+First line: whether px is running, with its address and pid. Then one line
+per target: name, requests, store size, mirrored files, mirror jobs dropped
+when its queue was full, and the last request time.
 
 Flags:
-  -i NAME   only this instance
+  -t NAME   only this target
 
 Examples:
   px ps
-  px ps -i acme
-  px ps | awk '$2 == "running" {print $1}'
+  px ps -t acme
+  px ps | awk 'NR > 2 {print $1}'
 `
 
 func setupPs(fs *flag.FlagSet) func([]string) error {
@@ -494,28 +451,29 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 		if len(args) > 0 {
 			return usage("px ps takes no arguments")
 		}
-		list := listInstances()
-		if instFlag != "" {
-			in, err := loadInstance(instFlag)
+		list := listTargets()
+		if targetFlag != "" {
+			tg, err := loadTarget(targetFlag)
 			if err != nil {
 				return err
 			}
-			list = []*instance{in}
-		}
-		if len(list) == 0 {
-			note("no instance yet: px start NAME")
-			return nil
+			list = []*target{tg}
 		}
 		stdout.budget = 0
-		stdout.printf("NAME  STATE  PORT  PID  REQUESTS  STORE  MIRROR  DROPPED  LAST\n")
+		if pid, ok := daemonPid(); ok {
+			stdout.printf("px running on 127.0.0.1:%d, pid %d\n", loadDaemon().Port, pid)
+		} else {
+			stdout.printf("px stopped: px start\n")
+		}
+		if len(list) == 0 {
+			note("no target yet: px target add NAME")
+			return nil
+		}
+		stdout.printf("TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST\n")
 		now := time.Now()
-		for _, in := range list {
-			state, pidS := "stopped", "-"
-			if pid, ok := in.pid(); ok {
-				state, pidS = "running", strconv.Itoa(pid)
-			}
+		for _, tg := range list {
 			var n, mirrored, dropped, last int64
-			if db, err := openRead(in.dir); err == nil {
+			if db, err := openRead(tg.dir); err == nil {
 				db.QueryRow("SELECT COUNT(*), COALESCE(MAX(start_ms),0) FROM requests").Scan(&n, &last)
 				db.QueryRow("SELECT COUNT(*) FROM static_files").Scan(&mirrored)
 				db.QueryRow("SELECT v FROM meta WHERE k='mirror_dropped'").Scan(&dropped)
@@ -525,7 +483,7 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 			if last > 0 {
 				lastS = clock(last, now)
 			}
-			stdout.printf("%s  %s  %d  %s  %d  %s  %d  %d  %s\n", in.name, state, in.cfg.Port, pidS, n, size(dirSize(in.dir)), mirrored, dropped, lastS)
+			stdout.printf("%s  %d  %s  %d  %d  %s\n", tg.name, n, size(dirSize(tg.dir)), mirrored, dropped, lastS)
 		}
 		return nil
 	}
@@ -546,26 +504,25 @@ func dirSize(dir string) int64 {
 
 const envHelp = `px env [--label L]
 
-Prints export lines that route a shell's tools through this instance with
-label L: http_proxy, https_proxy, HTTP_PROXY, HTTPS_PROXY (label as the
-proxy username), NO_PROXY, NODE_USE_ENV_PROXY=1, NODE_EXTRA_CA_CERTS,
-REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, PX_INSTANCE and PX_LABEL. On any error it
-prints "false", so eval "$(px env ...)" && curl stops instead of going
-around px. Run both in one shell command: an agent's shell may not keep
-variables between calls.
-Without --label it keeps PX_LABEL, else picks a random name like brave_otter
-and says so on stderr. Pass the same --label every time to keep your
-requests under one label.
-Java tools can't be labeled (Java refuses Basic auth on CONNECT). Go tools
-also need SSL_CERT_FILE=<the CA> or their own -k.
+Prints export lines that route a shell's tools through px to this target
+with label L: http_proxy, https_proxy, HTTP_PROXY, HTTPS_PROXY (target as
+the proxy username, label as the password), NO_PROXY,
+NODE_USE_ENV_PROXY=1, NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE,
+CURL_CA_BUNDLE, PX_TARGET and PX_LABEL. On any error it prints "false", so
+eval "$(px env ...)" && curl stops instead of going around px. Run both in
+one shell command: an agent's shell may not keep variables between calls.
+Without --label it keeps PX_LABEL, else picks a random name like
+brave_otter and says so on stderr. A label per account or test run keeps
+their traffic apart. Java tools can't send one (Java refuses Basic auth on
+CONNECT). Go tools also need SSL_CERT_FILE=<the CA> or their own -k.
 
 Flags:
   --label L   1-64 of [A-Za-z0-9._+-]; default PX_LABEL, else a random adjective_noun
-  -i NAME     instance
+  -t NAME     target
 
 Examples:
-  eval "$(px env --label me)" && curl https://acme.com/
-  eval "$(px env -i acme --label scanner)" && python3 scan.py
+  eval "$(px env -t acme --label me)" && curl https://acme.com/
+  eval "$(px env -t acme --label admin)" && python3 scan.py
   eval "$(px env --label node1)" && node app.js
 `
 
@@ -582,7 +539,7 @@ func setupEnv(fs *flag.FlagSet) func([]string) error {
 
 func env(args []string, label string) error {
 	if len(args) > 0 {
-		return usage("px env takes no arguments: px env --label me")
+		return usage("px env takes no arguments: px env -t acme --label me")
 	}
 	picked := false
 	if label == "" {
@@ -593,18 +550,18 @@ func env(args []string, label string) error {
 	if !labelRE.MatchString(label) {
 		return usage("bad label %q: use 1-64 of [A-Za-z0-9._+-]", label)
 	}
-	in, err := resolve()
+	tg, err := resolve()
 	if err != nil {
 		return err
 	}
-	if _, ok := in.pid(); !ok {
-		return usage("instance %s is not running: px start %s", in.name, in.name)
+	if _, ok := daemonPid(); !ok {
+		return usage("px is not running: px start")
 	}
 	if _, err := loadCA(); err != nil {
 		return err
 	}
 	ca := shq(filepath.Join(caDir(), "ca.crt"))
-	proxy := fmt.Sprintf("http://%s:px@127.0.0.1:%d", label, in.cfg.Port)
+	proxy := fmt.Sprintf("http://%s:%s@127.0.0.1:%d", tg.name, label, loadDaemon().Port)
 	stdout.budget = 0
 	for _, k := range []string{"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"} {
 		stdout.printf("export %s=%s\n", k, shq(proxy))
@@ -616,7 +573,7 @@ func env(args []string, label string) error {
 	for _, k := range []string{"NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"} {
 		stdout.printf("export %s=%s\n", k, ca)
 	}
-	stdout.printf("export PX_INSTANCE=%s\nexport PX_LABEL=%s\n", shq(in.name), shq(label))
+	stdout.printf("export PX_TARGET=%s\nexport PX_LABEL=%s\n", shq(tg.name), shq(label))
 	if picked {
 		note("label %s, picked at random: pass --label %s to keep it", label, label)
 	}

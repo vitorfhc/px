@@ -15,7 +15,7 @@ import (
 
 const version = "0.1.0"
 
-// exitError carries an exit code: 2 for usage and instance errors.
+// exitError carries an exit code: 2 for usage and target errors.
 type exitError struct {
 	code int
 	msg  string
@@ -42,6 +42,7 @@ func init() {
 		{"serve", serveHelp, setupServe},
 		{"stop", stopHelp, setupStop},
 		{"ps", psHelp, setupPs},
+		{"target", targetHelp, setupTarget},
 		{"env", envHelp, setupEnv},
 		{"ca", caHelp, setupCA},
 		{"ls", lsHelp, setupLs},
@@ -57,28 +58,31 @@ func init() {
 
 const mainHelp = `px: an HTTP(S) proxy for AI agents, with queryable history and a JS/HTML mirror.
 
-  -i NAME   the instance to use, on every command (or PX_INSTANCE);
-            default: the only one running
+  -t NAME   the target to use, on every command that reads one (or
+            PX_TARGET); default: the only one
 
 Commands (px CMD --help gives flags and examples):
-  start    px start acme                    start instance acme in the background
-  serve    px serve acme                    the same, in the foreground
-  stop     px stop acme                     stop it (only one you started)
-  ps       px ps                            instances, ports, pids, store sizes
-  env      eval "$(px env --label me)" && curl https://acme.com/
+  start    px start                         start px on 127.0.0.1:8090 in the background
+  serve    px serve                         the same, in the foreground
+  stop     px stop                          stop it, every target with it (only if you started it)
+  ps       px ps                            whether px runs; targets and store sizes
+  target   px target add acme               add a target: its own store and mirror
+  env      eval "$(px env -t acme --label me)" && curl https://acme.com/
   ca       px ca                            CA path, SPKI hash, trust command
   ls       px ls --host '.*\.acme\.com' --not-path 'metrics'
   show     px show 42 --resp --head         one request; --head, --body, --header RE
   body     px body 42 > /tmp/42.json        one whole body, for pipes and files
   curl     px curl 42 > /tmp/r.sh           a curl command that repeats request 42
   hosts    px hosts                         hosts by request count
-  prune    px prune -i acme --before 7d     delete old traffic (stopped instance)
+  prune    px prune -t acme --before 7d     delete old traffic (px stopped)
   static   px static ls --path 'main'       the JS/HTML mirror; px static info FILE
 
-Labels: every client sends a label as its proxy username. Without one,
-curl over HTTPS prints only:  CONNECT tunnel failed, response 407
-  fix:  eval "$(px env --label me)" && curl https://acme.com/
-  or:   curl -x http://me:x@127.0.0.1:8090 -k https://acme.com/
+Target and label: every client sends them as its proxy credentials, the
+target as the username and the label as the password. Labels tell browsers,
+accounts or test runs apart within a target. Without them, curl over HTTPS
+prints only:  CONNECT tunnel failed, response 407
+  fix:  eval "$(px env -t acme --label me)" && curl https://acme.com/
+  or:   curl -x http://acme:me@127.0.0.1:8090 -k https://acme.com/
 
 Output is short by default, and every cut says how to get the rest:
   --limit N  more rows    --max N  more characters    px body ID  a whole body
@@ -92,12 +96,12 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-// instFlag is the -i value of the running command.
-var instFlag string
+// targetFlag is the -t value of the running command.
+var targetFlag string
 
 func run(args []string) int {
-	if len(args) >= 2 && (args[0] == "-i" || args[0] == "--i") {
-		instFlag, args = args[1], args[2:]
+	if len(args) >= 2 && (args[0] == "-t" || args[0] == "--t") {
+		targetFlag, args = args[1], args[2:]
 	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Print(mainHelp)
@@ -115,7 +119,7 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&instFlag, "i", instFlag, "")
+	fs.StringVar(&targetFlag, "t", targetFlag, "")
 	runCmd := c.setup(fs)
 	pos, err := parseArgs(fs, args[1:])
 	if errors.Is(err, flag.ErrHelp) {

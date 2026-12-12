@@ -357,25 +357,48 @@ func TestFailureTrailersDuplex(t *testing.T) {
 	}
 }
 
-func TestLabels(t *testing.T) {
+func TestTargetsAndLabels(t *testing.T) {
 	p := startPx(t)
 	s := tlsServer(t, http.HandlerFunc(echoHandler), true)
-	// No credentials: 407 with the hint, for plain requests and CONNECT.
-	c, _ := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", p.port))
-	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", strings.TrimPrefix(s.URL, "https://"))
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-	if err != nil {
-		t.Fatal(err)
+	connect := func(auth string) (*http.Response, string) {
+		t.Helper()
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", p.port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if auth != "" {
+			auth = "Proxy-Authorization: Basic " + base64std(auth) + "\r\n"
+		}
+		fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: x\r\n%s\r\n", strings.TrimPrefix(s.URL, "https://"), auth)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
 	}
-	b, _ := io.ReadAll(resp.Body)
-	c.Close()
-	if resp.StatusCode != 407 || !strings.Contains(resp.Status, "px env --label") || !strings.Contains(string(b), "curl -x http://agentA:x@") ||
+	// No credentials: 407 with the hint, for plain requests and CONNECT.
+	resp, b := connect("")
+	if resp.StatusCode != 407 || !strings.Contains(resp.Status, `px env -t acme --label me`) || !strings.Contains(b, "curl -x http://acme:me@") ||
 		resp.Header.Get("Proxy-Authenticate") != `Basic realm="px"` {
 		t.Errorf("407: %s %v %s", resp.Status, resp.Header, b)
 	}
 	out, err := exec.Command("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-x", p.proxyURL("").String(), "http://127.0.0.1:1/").Output()
 	if string(out) != "407" {
-		t.Errorf("plain request without label: %s %v", out, err)
+		t.Errorf("plain request without credentials: %s %v", out, err)
+	}
+	// An unknown target, a target without a label, and a bad label each say what's wrong.
+	for auth, want := range map[string]string{
+		"nope:me": "px has no target nope: px target add nope",
+		"t:":      `bad label "": the proxy password is the label`,
+		"t":       `bad label "": the proxy password is the label`,
+		"t:a@b":   `bad label "a@b"`,
+		"../x:me": `bad target "../x"`,
+	} {
+		if resp, _ := connect(auth); resp.StatusCode != 407 || !strings.Contains(resp.Status, want) {
+			t.Errorf("%s: %s, want %q", auth, resp.Status, want)
+		}
 	}
 	// The label is recorded, and --label filters on it.
 	for _, l := range []string{"alice", "bob.2"} {
@@ -392,6 +415,64 @@ func TestLabels(t *testing.T) {
 	}
 	if _, errs, _ := p.px("ls", "--label", "bo"); !strings.Contains(errs, "0 matches") {
 		t.Errorf("--label matches the whole value: %s", errs)
+	}
+
+	// A target added while px runs takes traffic at once, into its own store.
+	if out := p.pxOK("target", "add", "beta"); !strings.HasPrefix(out, "added target beta: ") {
+		t.Errorf("target add: %s", out)
+	}
+	if out := p.pxOK("target", "add", "beta"); !strings.HasPrefix(out, "target beta exists") {
+		t.Errorf("target add again: %s", out)
+	}
+	beta := &pxi{t: t, home: p.home, name: "beta", port: p.port}
+	resp, err = beta.client("carol", true).Get(s.URL + "/beta-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	time.Sleep(300 * time.Millisecond)
+	if _, errs, code := p.px("ls"); code != 2 || !strings.Contains(errs, "several targets (beta, t): add -t NAME") {
+		t.Errorf("ls with two targets and no -t: %d %s", code, errs)
+	}
+	// Names that differ only in case are one name: macOS folders ignore case.
+	if _, errs, code := p.px("target", "add", "Beta"); code != 2 || !strings.Contains(errs, "target beta exists, and names differ in case only: use beta") {
+		t.Errorf("target add Beta: %d %s", code, errs)
+	}
+	if resp, _ := connect("T:me"); resp.StatusCode != 407 || !strings.Contains(resp.Status, "px has no target T, but t: names differ in case only") {
+		t.Errorf("T:me: %s", resp.Status)
+	}
+	if _, errs, code := p.px("ls", "-t", "BETA"); code != 2 || !strings.Contains(errs, "no target BETA, but beta: names differ in case only, so use -t beta") {
+		t.Errorf("ls -t BETA: %d %s", code, errs)
+	}
+	if ls := p.pxOK("-t", "beta", "ls"); strings.Count(ls, "\n") != 1 || !strings.Contains(ls, "  carol  ") || !strings.Contains(ls, "/beta-only") {
+		t.Errorf("ls -t beta:\n%s", ls)
+	}
+	if ls := p.pxOK("ls", "-t", "t"); strings.Contains(ls, "beta-only") || strings.Count(ls, "\n") != 2 {
+		t.Errorf("ls -t t holds beta's request:\n%s", ls)
+	}
+	if out, errs, code := p.px("ls", "-t", "gamma"); code != 2 || !strings.Contains(errs, "no target gamma: px target add gamma") {
+		t.Errorf("ls -t gamma: %d %s%s", code, out, errs)
+	}
+	if out, _, _ := p.px("env", "-t", "gamma", "--label", "x"); out != "false\n" {
+		t.Errorf("env for a missing target printed %q", out)
+	}
+	ps := p.pxOK("ps")
+	if !strings.HasPrefix(ps, fmt.Sprintf("px running on 127.0.0.1:%d, pid ", p.port)) || !strings.Contains(ps, "\nbeta  1  ") || !strings.Contains(ps, "\nt  2  ") {
+		t.Errorf("ps:\n%s", ps)
+	}
+	// GET / names the targets, for the extension's popup.
+	r, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", p.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Px      string
+		Targets []string
+	}
+	json.NewDecoder(r.Body).Decode(&v)
+	r.Body.Close()
+	if v.Px == "" || strings.Join(v.Targets, ",") != "beta,t" {
+		t.Errorf("GET /: %+v", v)
 	}
 }
 
@@ -417,7 +498,7 @@ func TestCrashRecovery(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	p.cmd.Process.Kill()
 	p.cmd.Wait()
-	if entries, _ := os.ReadDir(filepath.Join(p.home, "instances", "t", "tmp")); len(entries) == 0 {
+	if entries, _ := os.ReadDir(filepath.Join(p.home, "targets", "t", "tmp")); len(entries) == 0 {
 		t.Fatal("no part file left by the crash")
 	}
 	p.serve()
@@ -428,7 +509,7 @@ func TestCrashRecovery(t *testing.T) {
 	if b := p.pxOK("body", fmt.Sprint(rows[0]["id"])); b != "data: part0\n\ndata: part1\n\ndata: part2\n\n" {
 		t.Errorf("partial body %q", b)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(p.home, "instances", "t", "tmp")); len(entries) != 0 {
+	if entries, _ := os.ReadDir(filepath.Join(p.home, "targets", "t", "tmp")); len(entries) != 0 {
 		t.Errorf("tmp/ not empty: %v", entries)
 	}
 }

@@ -5,9 +5,9 @@ description: px, the HTTP(S) proxy that records a target's traffic for security 
 
 # px
 
-px is a proxy with a queryable history, one instance per target, shared by
-Chrome, you and other agents, each sending with a label. `px CMD --help` lists
-every flag; this file gives the workflows.
+px is a proxy with a queryable history: one px on 127.0.0.1:8090 and a store
+per target, shared by Chrome, you and other agents, each sending its target and
+a label. `px CMD --help` lists every flag; this file gives the workflows.
 
 ## Rules
 
@@ -22,27 +22,28 @@ every flag; this file gives the workflows.
 - **Quote every regex** in single quotes; zsh rejects a bare `?` or `*`.
   `--host`, `--method`, `--status` and `--label` match the whole value
   (`--host '.*\.acme\.com'`); `--path` and `--ct` search.
-- **Data is on stdout; notes are on stderr**: the instance used, `0 matches`.
-- **Instances are shared** with Chrome and other agents: stop or prune only yours.
+- **Data is on stdout; notes are on stderr**: the target used, `0 matches`.
+- **px is shared** with Chrome and other agents: stop it only if you started it.
 
-## Start or join an instance
+## Join a target
 
 ```sh
-px ps              # names, state, ports, store sizes
-px start acme      # only when no instance serves your target
+px ps                 # whether px runs; the targets and their store sizes
+px start && px target add acme    # only when px isn't running, or acme isn't listed
 ```
 
-With several running, add `-i NAME` to every command. Set the proxy and send
+With several targets, add `-t NAME` to every command. Set the proxy and send
 in one shell command, since your shell may not keep variables between calls:
 
 ```sh
-eval "$(px env --label me)" && curl -s https://acme.com/api/me
+eval "$(px env -t acme --label me)" && curl -s https://acme.com/api/me
 ```
 
-`px env` routes curl, Node and Python through px with your label and its CA;
-when it fails, `&&` stops curl from going around px. Keep one `--label`: without
-one, px env (like Chrome, per profile) picks a random name such as `brave_otter`.
-With no label at all, curl shows only `CONNECT tunnel failed, response 407`.
+`px env` routes curl, Node and Python through px (target as proxy username,
+label as password) with px's CA; when it fails, `&&` stops curl going around
+px. Keep one `--label` per identity, such as a test account (`px ls --label
+'alice'`); without one, px env picks a random one like `brave_otter`. Without
+a known target, curl shows `CONNECT tunnel failed, response 407` (`-v`: why).
 
 ## Find requests
 
@@ -53,9 +54,9 @@ px ls --host 'api\.acme\.com' --resp 'reset_token' --limit 5
 px hosts
 ```
 
-A row not done shows `pending`, `aborted` or `error` in place of its duration;
-a 502 marked `error` is px's failed dial, not the server. `--req` and `--resp` decode
-every body they meet, so narrow with `--host` first.
+A row not done shows `pending`, `aborted` or `error` for its duration; a 502
+marked `error` is px's failed dial. `--req` and `--resp` decode every body they
+meet, so narrow with `--host` first.
 
 ## Read one request
 
@@ -110,8 +111,7 @@ into the next replay. With `-d`, add the `Content-Type`, or curl sends form-urle
 
 ```sh
 px show 42 --ws                                 # > sent, < received
-px show 42 --ws --max 999999999 > /tmp/42.ws    # every frame, into a file
-rg 'session' /tmp/42.ws                         # --req/--resp skip frames
+px show 42 --ws --max 999999999 > /tmp/42.ws    # every frame, for rg (--req/--resp skip frames)
 ```
 
 ## Read the mirror

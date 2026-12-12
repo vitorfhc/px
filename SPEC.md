@@ -20,7 +20,7 @@ These rules come before every other output detail in this spec. When a detail se
 - **Every cut says so.** It says what is left and gives the exact flag or command that gets it, for example `…+48,210 chars: --max 50300`. Nothing is dropped silently.
 - **One knob for more.** `--max N` counts characters, for header values, bodies, SSE events, joined text and WebSocket frames alike, and `--limit N` counts rows. `px body` prints a whole body. It is made for pipes and files, and its `--help` and the skill say to redirect it.
 - **Binary is never printed.** It becomes one line with its type, size and hash.
-- **Data goes on stdout, notes on stderr,** one line each: the instance used, `20 shown, more: --before-id 4790`, `0 matches`.
+- **Data goes on stdout, notes on stderr,** one line each: the target used, `20 shown, more: --before-id 4790`, `0 matches`.
 - **Ask for the part you need.** Every view has a narrower form, and help and the skill lead with it:
   - `px show ID --resp --head` gives the status and headers;
   - `--header 'set-cookie'` gives one header in full;
@@ -47,19 +47,19 @@ These numbers come from 14 real projects in another proxy (36 GB). The budgets b
 
 These were settled with the user. Do not reopen them.
 
-1. **One daemon per target.** Each instance has a name, a port, and a folder holding everything about that target. Several targets mean several px instances on different ports. A Chrome profile serves one target and points at one instance.
-2. **Labels say who sent a request.** The proxy username is the label. px answers 407 to any client that sends no credentials. The Chrome extension sends its profile's label, which stays fixed until Chrome restarts.
+1. **One daemon, one port, a store per target.** px runs once per `PX_HOME`, on `127.0.0.1:8090`, and serves every target. Each target has a name and a folder holding everything about it. A Chrome profile serves one target. (Until 2026-12-12 px ran one daemon per target on its own port; the user changed this so clients deal with one port.)
+2. **Target and label in the proxy credentials.** The proxy username is the target and the password is the label. The target picks the store; the label says who sent a request, and tells browsers, accounts or test runs apart within a target (account isolation, separate tests). px answers 407 to a client that sends no credentials, a target it doesn't have, or a bad label. The Chrome extension sends its profile's target and label, which stay fixed until Chrome restarts.
 3. **Store everything in full, losslessly.** No size cap and no skipped types. Bodies are stored as the wire bytes: after chunked transfer decoding, before content decoding (still gzip, br or zstd). Each distinct body is stored once, keyed by SHA-256 and zstd-compressed. px decodes for display and search.
 4. **WebSockets** pass through, and every frame is recorded.
 5. **No rewriting, no intercept, no send/replay.** px changes nothing in transit. `px curl <id>` prints an equivalent curl command, and agents send with curl through px.
 6. **Exact protocol passthrough.** The client's protocol is kept to the server: h2 stays h2 and HTTP/1.1 stays HTTP/1.1.
 7. **Filters are flags with RE2 regex values,** and every flag must match.
 8. **SSE is shown as events, and as joined text** from a JSON path the agent names.
-9. **Lifecycle:** `px start`, `stop` and `ps`, plus `serve` in the foreground.
-10. **Instances by name,** chosen with `-i NAME` or `PX_INSTANCE`. If only one is running, it is the default. Every command says which instance it used.
-11. **Own CA, shared by all instances,** with an option to import another cert and key.
-12. **A built-in mirror, on by default** (`--no-mirror` turns it off). It is px's own minimal replacement for jxscout and starts with each instance. It works from a bounded queue with CPU limits, formats JS with esbuild (in a child px process), extracts inline scripts, and versions every file with go-git (one commit of all changed files after a quiet period). Its folder reads like the URLs (`<host>/<path>`), with as few naming rules as possible and a README that states them. "What loaded this file" is read from the `Referer` header in history when asked. There are no source maps.
-13. **Everything about a target lives in its folder:** one SQLite database (traffic tables plus separate mirror tables) and `instance.json`. No database is shared between instances.
+9. **Lifecycle:** `px start`, `stop` and `ps`, plus `serve` in the foreground. `px target add NAME` adds a target, even while px runs; px never creates one from traffic, so a typo can't scatter it.
+10. **Targets by name,** chosen with `-t NAME` or `PX_TARGET`. If only one exists, it is the default. Every command that reads a store says which target it used.
+11. **Own CA, shared by all targets,** with an option to import another cert and key.
+12. **A built-in mirror, on by default** (`--no-mirror` turns it off). It is px's own minimal replacement for jxscout and runs for each target. It works from a bounded queue with CPU limits, formats JS with esbuild (in a child px process), extracts inline scripts, and versions every file with go-git (one commit of all changed files after a quiet period). Its folder reads like the URLs (`<host>/<path>`), with as few naming rules as possible and a README that states them. "What loaded this file" is read from the `Referer` header in history when asked. There are no source maps.
+13. **Everything about a target lives in its folder:** one SQLite database (traffic tables plus separate mirror tables) and `target.json`. No database is shared between targets.
 14. **Disk:** `px prune` deletes old traffic. Nothing packs or compresses stopped stores.
 
 ## Layout
@@ -67,18 +67,21 @@ These were settled with the user. Do not reopen them.
 `PX_HOME` defaults to `~/.px` and is created with mode 0700, since it holds every cookie px sees. No path outside it is hardcoded.
 
 ```
-~/.px/ca/ca.crt ca.key leaf.key     CA, and one key shared by all leaf certs (keys 0600)
-~/.px/instances/<name>/instance.json   port, mirror dir, settings
-~/.px/instances/<name>/lock            flock held by the running daemon; holding it is what "running" means
-~/.px/instances/<name>/px.db           traffic and mirror tables
-~/.px/instances/<name>/bodies/ab/<sha256>.zst
-~/.px/instances/<name>/tmp/<id>.part   body of a request still streaming, raw
-~/.px/instances/<name>/exports/        body files written by px curl
-~/.px/instances/<name>/static/         mirror (a git repo); --mirror DIR moves it
-~/.px/instances/<name>/px.log
+~/.px/ca/ca.crt ca.key leaf.key      CA, and one key shared by all leaf certs (keys 0600)
+~/.px/lock                           flock held by the daemon (its pid inside); holding it is what "running" means
+~/.px/px.json                        the last run: port, no_mirror
+~/.px/px.log
+~/.px/targets/<name>/target.json     mirror dir; the file is what makes a target
+~/.px/targets/<name>/px.db           traffic and mirror tables
+~/.px/targets/<name>/bodies/ab/<sha256>.zst
+~/.px/targets/<name>/tmp/<id>.part   body of a request still streaming, raw
+~/.px/targets/<name>/exports/        body files written by px curl
+~/.px/targets/<name>/static/         mirror (a git repo); px target add NAME --mirror DIR moves it
 ```
 
-Instance names match `[A-Za-z0-9._-]+`.
+Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that differ only in case are one name, on every system: macOS folders ignore case, so `Acme` would open `acme`'s store a second time. `px target add Acme` beside `acme` exits 2 naming `acme`, and the proxy's 407 and `-t Acme` say so too.
+
+- `serve` moves each `~/.px/instances/<name>` left by the one-daemon-per-instance px to `targets/<name>` once, keeping its traffic and mirror setting. It writes `target.json` before moving the folder, so a crash leaves the folder in `instances/` for the next start. An old daemon still holding its instance's lock stops the move with exit 2, and an old `px prune` holding it asks to wait. A name that isn't a valid target name stays, with the fix in px.log, and `px start` says some weren't moved.
 
 - The first command that needs the CA creates it, `px ca` included. Its common name is `px CA`, so a person can find it in Keychain Access.
 - `start` and the mirror run px itself through `os.Executable()`, never through PATH.
@@ -86,16 +89,17 @@ Instance names match `[A-Za-z0-9._-]+`.
 ## Proxy
 
 **Listener and requests to px itself**
-- Listen only on `127.0.0.1:PORT`. The port comes from `--port`, else the one in `instance.json`, else the first port from 8090 up that binds and isn't saved in another instance's `instance.json` (8080 is Caido's default). Choose it by binding, never by probing whether it's free, and save it.
-- A saved port that won't bind is an error: `px: port 8090 is in use: px start A --port N`, exit 2. Taking another port silently could send one target's Chrome profile into another target's instance.
+- Listen only on `127.0.0.1:8090` (8080 is Caido's default). `--port N` on `start` or `serve` changes it for that run only, for tests and clashes; px.json records it so CLI commands find the daemon, and the extension stays on 8090.
+- A port that won't bind is an error: `px: port 8090 is in use: px ps, or px start --port N`, exit 2. px never moves to another port by itself.
+- `serve` writes px.json with its port as soon as it holds the lock, so `px env` and a second `px start` never hand out the last run's port while targets open; `px start` prints only once px answers. It opens every target before listening (store, writer, mirror). A target that fails to open is logged and skipped, so one broken target doesn't stop the others; its requests get 502 with the error. A target added while px runs opens at its first request; a name with no folder isn't remembered, so `px target add` needs no restart.
 - The daemon ignores `HTTP(S)_PROXY` and similar variables, so its own upstream traffic never loops back into px.
-- **Direct requests** to px's own port (origin form, not proxied) are answered only when `Host` is `127.0.0.1:PORT` or `localhost:PORT`. `GET /` returns `{"px":"<version>","instance":"<name>","port":N}` with no label needed. Anything else gets a 400.
+- **Direct requests** to px's own port (origin form, not proxied) are answered only when `Host` is `127.0.0.1:PORT` or `localhost:PORT`. `GET /` returns `{"px":"<version>","port":N,"pid":N,"targets":["<name>",…]}` with no credentials needed. Anything else gets a 400.
 
-**Labels**
-- Read `Proxy-Authorization: Basic`. The username is the label: at most 64 characters of `[A-Za-z0-9._+-]` (an `@` breaks curl's proxy URL). The password is ignored.
-- Without credentials, answer `407` with `Proxy-Authenticate: Basic realm="px"`. Put a one-line hint in both the reason phrase and the body, for example `curl -x http://agentA:x@127.0.0.1:8090 …` or `eval "$(px env --label agentA)"`.
+**Target and label**
+- Read `Proxy-Authorization: Basic`. The username is the target, a name px has. The password is the label: at most 64 characters of `[A-Za-z0-9._+-]` (an `@` breaks curl's proxy URL).
+- Otherwise answer `407` with `Proxy-Authenticate: Basic realm="px"`, and a one-line hint in both the reason phrase and the body that fits the case: without credentials `curl -x http://acme:me@127.0.0.1:8090 …` or `eval "$(px env -t acme --label me)"`; for an unknown target `px has no target X: px target add X`; for a bad label, the label rule. A target whose store fails to open gets a 502 with the error.
 - curl over HTTPS shows only `CONNECT tunnel failed, response 407`, so `px --help` quotes that message and its fix.
-- A CONNECT's label applies to every request in its tunnel. Never forward `Proxy-*` headers.
+- A CONNECT's target and label apply to every request in its tunnel. Never forward `Proxy-*` headers.
 
 **Tunnels**
 - Plain HTTP requests in absolute form are forwarded.
@@ -143,7 +147,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 ## Storage
 
 **`px.db`** (`modernc.org/sqlite`, WAL, `synchronous=NORMAL`)
-- One writer goroutine per daemon owns the write connection (`_txlock=immediate`) and batches every 100 ms. Everything px writes goes through it, mirror tables included.
+- One writer goroutine per target owns that store's write connection (`_txlock=immediate`) and batches every 100 ms. Everything px writes to the store goes through it, mirror tables included.
 - Set `journal_size_limit`. Every 30 s the writer tries `wal_checkpoint(TRUNCATE)` and ignores BUSY. With 20 readers looping, the WAL grew from 4.4 MB to 39 MB and never shrank.
 - CLI commands open the file read-only. No reader holds a transaction while it sleeps or scans bodies.
 - If a write to the store fails, from a full disk for example, the daemon logs it and exits. Forwarding traffic it can't record would break Decision 3 without anyone noticing, and Chrome's proxy error is the louder signal.
@@ -167,7 +171,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 - At the end, if the hash is new, compress with a pool of reused zstd encoders (`WithEncoderConcurrency(1)`) into a temp file, fsync it, and rename it to `bodies/<2 hex>/<sha256>.zst`. If the hash already exists, don't write it again. Keeping 100 encoders open while streaming used 168 MB; zstd over bytes already compressed ran at 3.4 GB/s.
 - Order of operations: store the body, commit the row, then delete the `.part`. A reader that gets ENOENT on a `.part` re-reads the row once.
 
-**Startup recovery.** Before listening, `serve`:
+**Startup recovery.** Before listening, `serve` opens every target and, for each:
 - stores each leftover `tmp/<id>.part` as its row's body,
 - marks every `pending` row `aborted`,
 - empties `tmp/`.
@@ -178,12 +182,12 @@ Instance names match `[A-Za-z0-9._-]+`.
 
 **Conventions**
 - No prompts, no color unless stdout is a TTY, and no spinners.
-- Every command that reads a store prints the instance it used on stderr (`px: instance acme`).
+- Every command that reads a store prints the target it used on stderr (`px: target acme`).
 - `--help` on every command lists its flags with three examples; `px --help` gives each command with a one-line example.
 - Errors are one line: what went wrong and the command that fixes it.
-- Exit codes: 0 for success, including an empty result; 2 for usage or instance errors.
+- Exit codes: 0 for success, including an empty result; 2 for usage or target errors.
 - An empty result prints `0 matches` on stderr, plus a reminder that `--host`, `--method`, `--status` and `--label` match the whole value (`--host '.*\.acme\.com'`) and that `? . + ( [ |` need a backslash.
-- `px --help` lists `-i NAME` first, and every command takes it. With several instances running and no `-i`, the error names them.
+- `px --help` lists `-t NAME` first, and every command that reads a target takes it. With several targets and no `-t`, the error names them.
 - Every regex in a help example is single-quoted, since zsh rejects an unquoted `?` or `*`.
 - Flags may come before or after the arguments (`px show 42 --resp`).
 - Lists show 20 by default. Lists print no totals, because counting a body regex means scanning everything.
@@ -193,18 +197,19 @@ Instance names match `[A-Za-z0-9._-]+`.
 
 | Command | Does |
 |---|---|
-| `px start NAME [--port N] [--no-mirror] [--mirror DIR]` | Creates the instance if it is new, runs `serve` detached (logging to px.log), waits until it listens, and prints: name, address, pid, mirror folder, and the `px env` line to run. If the instance is already running, prints the same and exits 0. If `serve` exits before it listens, prints the last line of px.log and exits 2 |
-| `px serve NAME [same flags]` | The same, in the foreground (for launchd, tmux or tests). Takes the instance's lock, or exits 2 if another process holds it |
-| `px stop NAME` | SIGTERM to the lock holder, then waits for the flush. Requests still in flight end as `aborted` |
-| `px ps` | One line per instance folder: name, state (by its lock), port, pid, requests, store size, mirror files, dropped mirror jobs, last request time |
-| `px env [--label L]` | `export` lines: `http_proxy`, `https_proxy`, `HTTP_PROXY` and `HTTPS_PROXY` with the label as credentials; `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1,::1`; `NODE_USE_ENV_PROXY=1`; `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` set to the CA; `PX_INSTANCE` and `PX_LABEL`. Without `--label` it keeps a valid `PX_LABEL`, else picks a random `adjective_noun` like the extension's (`brave_otter`) and names it on stderr: `px: label brave_otter, picked at random: pass --label brave_otter to keep it`. On any error it also prints `false` on stdout, so `eval "$(px env …)" && curl …` stops instead of sending around px (a failed command substitution leaves `eval` an empty string, which succeeds). `--help` says that Java tools can't be labeled (Java refuses Basic auth on CONNECT) and that Go tools need `SSL_CERT_FILE` or their own `-k` |
+| `px start [--port N] [--no-mirror]` | Runs `serve` detached (logging to `~/.px/px.log`), waits until it listens, and prints: address, pid, targets, mirror on or off, and the `px env` line to run. If px is already running, prints the same and exits 0. If `serve` exits before it listens, prints the last line of px.log and exits 2 |
+| `px serve [same flags]` | The same, in the foreground (for launchd, tmux or tests). Takes `~/.px/lock`, or exits 2 if another process holds it |
+| `px stop` | SIGTERM to the lock holder, then waits for every target's flush. Requests still in flight end as `aborted`. It stops every target, so its help says to stop px only if you started it |
+| `px ps` | A first line saying whether px runs (address, pid), then one line per target: name, requests, store size, mirror files, dropped mirror jobs, last request time |
+| `px target add NAME [--mirror DIR]` | Creates the target's folder, `target.json` and an empty store. A running px takes it at its first request. On an existing target, `--mirror` is saved and applies when px next opens it |
+| `px env [--label L]` | `export` lines: `http_proxy`, `https_proxy`, `HTTP_PROXY` and `HTTPS_PROXY` with the target and label as credentials (`http://TARGET:LABEL@127.0.0.1:8090`); `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1,::1`; `NODE_USE_ENV_PROXY=1`; `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` set to the CA; `PX_TARGET` and `PX_LABEL`. The target comes from `-t`, `PX_TARGET` or the only one, and must exist; px must be running. Without `--label` it keeps a valid `PX_LABEL`, else picks a random `adjective_noun` like the extension's (`brave_otter`) and names it on stderr: `px: label brave_otter, picked at random: pass --label brave_otter to keep it`. On any error it also prints `false` on stdout, so `eval "$(px env …)" && curl …` stops instead of sending around px (a failed command substitution leaves `eval` an empty string, which succeeds). `--help` says that Java tools can't be labeled (Java refuses Basic auth on CONNECT) and that Go tools need `SSL_CERT_FILE` or their own `-k` |
 | `px ca [--import CERT KEY]` | Prints the CA path, the leaf SPKI hash, the macOS trust command (`security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db …`) and the command that removes the cert with its trust (`security delete-certificate -t -Z <SHA-256> ~/Library/Keychains/login.keychain-db`; `remove-trusted-cert` would leave the cert behind), without running either. `--import` checks that the key matches and the cert is a CA, and says it applies from the next start |
 | `px ls [filters] [--limit N] [--before-id N] [--after-id N] [--follow DUR] [--json] [--ids]` | History, newest first; with `--after-id`, oldest first |
 | `px show ID [--req\|--resp] [--head\|--body\|--header RE] [--max N] [--sse\|--sse-text --sse-path P] [--ws]` | One request: the request line, headers and body, then the same for the response. Header values are cut at 200 characters and bodies at 2,000 decoded characters; `--max N` raises both. Each cut gives what is left and the `--max` that prints it. A binary body becomes a one-line summary. Narrower views, each combining with `--req` or `--resp`: `--head` prints only the start line and headers; `--body` prints only the body, still cut; `--header RE` prints only the headers whose name matches RE in full, case-insensitive like `--host`, with their values uncut (`--header 'set-cookie\|location'`) |
 | `px body ID [--req] [--raw]` | The whole body on stdout, decoded unless `--raw`, for piping into a file, jq or rg |
 | `px curl ID [--direct] [--config FILE]` | An equivalent curl command (see below) |
 | `px hosts [filters] [--limit N]` | Distinct hosts with count and last time seen, highest count first |
-| `px prune (--before DUR\|TIME \| filters) [--dry-run]` | Only on a stopped instance. Deletes matching requests, their headers and frames, then any body file nothing uses anymore. Prints counts and bytes freed. Requires `--before` or at least one filter |
+| `px prune (--before DUR\|TIME \| filters) [--dry-run]` | Only while px is stopped (it holds `~/.px/lock` meanwhile, so px can't start). Deletes matching requests, their headers and frames, then any body file nothing uses anymore. Prints counts and bytes freed. Requires `--before` or at least one filter |
 | `px static ls [--host RE] [--path RE] [--limit N]` | Mirrored files: path (relative to the mirror folder, which stderr names), current request id, number of versions, URL last |
 | `px static info FILE\|URL [--limit N]` | One file (see Mirror) |
 
@@ -212,7 +217,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 - Every header is inline except `Host` (kept when it differs from the URL's host), `Content-Length`, `Connection`, `Accept-Encoding` and `Proxy-*`.
 - Adds `--compressed`, `--path-as-is -g`, and the recorded HTTP version.
 - The body goes inline only if it is text of at most 2,000 characters whose only control characters are `\n` and `\t`. Otherwise it is saved to `exports/<id>.body` and referenced by absolute path, because an agent retyping a multipart body loses the CRs.
-- By default the command goes through this instance with the caller's label (`PX_LABEL`, else `curl`) and `-k`.
+- By default the command goes through px to this target with the caller's label (`PX_LABEL`, else `curl`) and `-k`.
 - `--direct` drops the proxy for a portable PoC.
 - `--config FILE` writes a curl config instead, for `curl -K`: the proxy, `-k`, and the same headers minus `Content-Type` and `Cookie`.
   - The cookies go to a jar, `FILE.jar`, in Netscape format: the request's host, path `/`, secure for https, and session expiry.
@@ -258,7 +263,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 
 **Queue and limits**
 - A bounded channel of 10,000. When it is full, drop the job, add one to the counter `px ps` shows, and never slow the proxy.
-- `max(1, NumCPU/4)` workers.
+- `max(1, NumCPU/4)` workers per target, and at most that many `px fmt` children at once across all targets.
 - Skip any job whose (URL, body hash) was already processed.
 
 **Formatting** happens in a child process (`px fmt`, reading stdin and writing stdout), killed after 10 s; on failure or timeout the original is written.
@@ -293,11 +298,11 @@ static/
   - An inline script takes the page's file name with `.inline-N.js` in place of its extension, N counting from 1 in document order. When a newer version of the page has fewer, the extra files are emptied, so no stale script looks current.
 - **Same file:** the same path with a different query maps to the same file, and a new body is a new version.
 - **No collisions by design:** every file ends in `.js` or `.html`, so a page at `/a` (`a.html`) and a script at `/a/b.js` (`a/b.js`) don't collide. Paths that differ only in case share one file on macOS; that's accepted.
-- **`README.md`** is written once, when the mirror is created, in at most ten lines, for an agent that finds the folder before it knows px:
-  - what the folder is, and its instance (`--mirror DIR` hides the name);
+- **`README.md`** is written when the mirror is created, and rewritten when px's own text changes (a README.md that doesn't start `# px mirror of` is never touched), in at most ten lines, for an agent that finds the folder before it knows px:
+  - what the folder is, and its target (`--mirror DIR` hides the name);
   - the rules above, and that HTML is mirrored only when a browser loaded it as a page;
   - old versions with `git log --oneline -5 -- <file>` and `git show <commit>:<file>` (a checkout would leave an old file looking current);
-  - `px -i NAME static info <file>` for the requests behind a file;
+  - `px -t NAME static info <file>` for the requests behind a file;
   - `rg -o '.{0,80}X.{0,80}'` for minified lines.
 
 **Confinement** (hostile input). Go decodes `%2f` in `URL.Path`, so `/..%2f..%2fLibrary%2fLaunchAgents%2fx.plist` would land outside the folder.
@@ -324,7 +329,7 @@ It is all read from history when asked, and nothing extra is stored.
 
 ## Chrome extension (`extension/`)
 
-The simple way to send a Chrome profile's traffic through px. One profile serves one target (Decision 1), so the popup has one port, not a list.
+The simple way to send a Chrome profile's traffic through px. One profile serves one target (Decision 1), so the popup has one target field, not a list.
 
 It keeps what the user likes in the Caido Chrome extension (v0.1.2), traced in its code:
 - the one-click switch: on is `chrome.proxy.settings.set({value: {mode: "fixed_servers", rules: {singleProxy: {scheme: "http", host, port}}}, scope: "regular"})`;
@@ -336,29 +341,29 @@ It drops Caido's list of entries, its colors, its port auto-detect, its host fie
 
 The px extension:
 
-- MV3, plain JS, no build step, at most about 150 lines including the popup.
+- MV3, plain JS, no build step, at most about 170 lines including the popup.
 - Permissions: `proxy`, `webRequest`, `webRequestAuthProvider`, `storage` and `alarms`; host permission `<all_urls>`.
 - **Popup:**
+  - the target, checked against the target rule as it is typed. A new profile has none;
   - the label, checked against the label rule as it is typed. A new profile starts with a random `adjective_noun` name, like Docker's container names (`brave_otter`), picked once and kept;
-  - a port field;
   - an on/off switch, on by default;
   - "Browse directly while px isn't running", off by default.
 
-  The proxy is always `127.0.0.1:PORT`. When the popup opens, it calls `GET http://127.0.0.1:PORT/` and shows the instance name px returns, or `nothing answers on 127.0.0.1:PORT: run px ps, then px start NAME`. Changing the port while on applies at once.
+  There is no port field: the proxy is `127.0.0.1:8090`. A `testPort` key in storage overrides it, for gate 4; on install or update the extension removes the `port` key the old popup saved per profile. When the popup opens, and as the target is typed, it calls `GET http://127.0.0.1:8090/` and shows `px target acme on 127.0.0.1:8090`, `px has no target acme: px target add acme`, `type a target: px ps lists them`, or `nothing answers on 127.0.0.1:8090: run px start`.
 - **Background:**
   - Sets the proxy as above, with no bypass list, since Chrome already sends loopback addresses direct.
   - Off is `chrome.proxy.settings.clear({scope: "regular"})`. Caido's `{mode: "system"}` would override another proxy extension and leave it showing ON while traffic goes direct.
-  - Answers `webRequest.onAuthRequired` (`asyncBlocking`) only when `isProxy` is true and the challenger is `127.0.0.1:PORT`, with `{username: label, password: "px"}`. It answers each request id once, then cancels, so a rejected label can't loop.
+  - Answers `webRequest.onAuthRequired` (`asyncBlocking`) only when `isProxy` is true and the challenger is `127.0.0.1:PORT`, with `{username: target, password: label}`. With no target it cancels, so pages fail and nothing goes around px. It answers each request id once, then cancels, so a rejected target or label can't loop.
   - **Fallback**, only while on and "browse directly" is ticked: when `GET http://127.0.0.1:PORT/` doesn't return px's answer within 2 s, the extension clears the proxy setting, so the profile browses directly and px sees nothing. It checks when the setting changes or the worker starts, when a request fails with `net::ERR_PROXY_CONNECTION_FAILED` (a failed `GET` page load is then reloaded directly), on each page load while direct, and every 30 s (`chrome.alarms`). The page load that finds px back still goes direct; the next request goes through px. Unticked, a stopped px makes pages fail, so nothing goes around px unseen.
-- **Storage:** `chrome.storage.local`, so each profile keeps its own label, port and switches.
-- **Label changes:** Chrome caches proxy credentials, so a new label applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, which restarts every profile. Closing the windows isn't enough on macOS. The popup says so under the label field.
-- **Badge:** `ON` while traffic goes through px, `DOWN` while the fallback browses directly (the tooltip says why), empty while off. Chrome fits only about four characters, so a label wouldn't fit.
+- **Storage:** `chrome.storage.local`, so each profile keeps its own target, label and switches.
+- **Target and label changes:** Chrome caches proxy credentials, so a changed target or label applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, which restarts every profile. Closing the windows isn't enough on macOS. The popup says so. The first target set applies at once, since nothing was cached.
+- **Badge:** `ON` while traffic goes through px, `SET` while on with no target (pages fail), `DOWN` while the fallback browses directly (the tooltip says why), empty while off. Chrome fits only about four characters, so a label wouldn't fit.
 - **Install:** `chrome://extensions`, Developer mode, Load unpacked on the `extension/` folder of the px clone, documented in the README.
 
 ## Skill (`skills/px/SKILL.md`) and README
 
 An Agent Skills file (`name`, `description` frontmatter) of at most 150 lines. It gives the goal of each workflow with a worked example:
-- start or join an instance (`px ps`, then `-i NAME` on every command when several run), then run `eval "$(px env --label me)" && curl …` in the same shell command (an agent's shell may not keep variables between calls);
+- join a target (`px ps`, then `px start` or `px target add NAME` if missing, and `-t NAME` on every command when there are several), then run `eval "$(px env -t NAME --label me)" && curl …` in the same shell command (an agent's shell may not keep variables between calls); a label per identity, such as a test account, keeps its traffic apart;
 - read only what's needed: `--resp --head` for status and headers, `--header RE` for one header in full, `--body` for the body alone, `px body ID | jq …` for a field of a JSON body;
 - find a chat request and read its SSE text (list the paths, then pick one);
 - catch the request a click causes: note the newest id (`px ls --ids --limit 1`) before asking for the click, then `px ls --after-id ID --follow 60s`;
@@ -370,7 +375,7 @@ An Agent Skills file (`name`, `description` frontmatter) of at most 150 lines. I
 It also says:
 - the small-output rules, and that `px body` always goes to a pipe or a file;
 - quote every regex;
-- never stop an instance you didn't start, since Chrome and other agents share it.
+- never stop px unless you started it, since Chrome and other agents share it and it stops every target.
 
 The CLI must be usable without the skill: `--help` alone should be enough.
 
@@ -380,12 +385,14 @@ The README covers people:
   - in the keychain with the command `px ca` prints, which asks for the password and makes every app on this Mac trust px;
   - for a dedicated Chrome only: `open -na 'Google Chrome' --args --user-data-dir=DIR --ignore-certificate-errors-spki-list=HASH`, then Load unpacked inside it. The flag works only together with `--user-data-dir`.
 - **The extension.** Disable Caido's extension in a px profile.
-- **After a reboot or `px stop`,** pages in that profile fail with a proxy error until `px start NAME`. `px ps` lists names and ports.
-- **Freeing space:** `px ps` (store size), `px stop NAME`, `px prune -i NAME --before 7d`, `px start NAME`.
+- **Targets and labels:** `px start`, `px target add NAME`, then `px env -t NAME --label L` or `curl -x http://NAME:L@127.0.0.1:8090`; labels for account isolation and separate tests.
+- **After a reboot or `px stop`,** pages in px profiles fail with a proxy error until `px start`. `px ps` lists the targets.
+- **Freeing space:** `px ps` (store size), `px stop`, `px prune -t NAME --before 7d`, `px start`.
+- **Coming from one daemon per instance:** stop the old daemons; the first `px start` moves each instance to a target of the same name.
 - **The mirror:** its git history keeps every page version.
 - **Cleanup:**
-  - Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME` and any `--mirror` folder.
-  - Uninstall: stop each instance, run the removal command `px ca` prints, delete `~/.px` and the binary, and remove the extension in each profile, which also clears its proxy setting.
+  - Delete a target: `px stop`, remove `~/.px/targets/NAME` and any `--mirror` folder, then `px start`.
+  - Uninstall: `px stop`, run the removal command `px ca` prints, delete `~/.px` and the binary, and remove the extension in each profile, which also clears its proxy setting.
 
 ## Dependencies
 
@@ -446,7 +453,7 @@ All of these must pass, with their output shown.
   - an h2 echo works full duplex.
 - **WebSocket:** 100 text and binary frames each way with permessage-deflate and context takeover, using `coder/websocket` as the peer. They are recorded in order, and `px show --ws` prints them decoded.
 - **Encodings:** for gzip, br and zstd responses, the stored bytes match the server's (SHA-256), and `--resp` and `px show` see the decoded text.
-- **Labels:** no credentials gets a 407 with the hint; the label is recorded; `--label` filters on it. The `px env` lines route curl, Node and Python through px with the label; without `--label`, `px env` keeps `PX_LABEL` or picks a random `adjective_noun`, the same words as the extension's.
+- **Targets and labels:** no credentials, an unknown target and a bad label each get a 407 with their hint; the label is recorded; `--label` filters on it. A target added while px runs takes traffic at once, into its own store (`px ls -t` sees only its own). With two targets and no `-t`, commands name both. An old `instances/NAME` folder becomes target `NAME` with its traffic, unless its old daemon still runs. The `px env` lines route curl, Node and Python through px with the target and label; without `--label`, `px env` keeps `PX_LABEL` or picks a random `adjective_noun`, the same words as the extension's.
 - **Crash:** `kill -9` mid-stream, then restart. The row is `aborted` with its partial body, and `tmp/` is empty.
 - **Mirror:** a test site with an external script, a module import, an `import()` chunk, inline scripts and a cross-site script produces:
   - the files at the paths the layout rules give, formatted, with README.md at the root. The site includes `/` (`index.html`), a page at `/a` beside a script at `/a/b.js`, and a script served without `.js`;
@@ -461,15 +468,15 @@ All of these must pass, with their output shown.
   - `show --head`, `--body` and `--header RE` each print only their part, on either side; `--header` prints a 2 KB CSP whole;
   - **the output budget holds.** A test runs every command with default flags against a store of worst cases: a 50 MB text body, 300 headers of 8 KB, 100k WebSocket frames, a 1.45 MB SSE stream, 10k hosts and 10k mirrored files. It fails if any command except `px body` and `px curl` prints more than 10,000 characters to stdout, or cuts something without saying how to get the rest;
   - `eval "$(px env --label t)" && curl …` doesn't run curl when `px env` fails;
-  - `px start` on a saved port that's in use exits 2 with the fix;
+  - `px start` on a port that's in use exits 2 with the fix;
   - `--follow 2s` returns;
-  - `prune` refuses a running instance and works on a stopped one;
+  - `prune` refuses while px runs and works while it's stopped;
   - `ca --import` works;
   - lists default to 20.
 
 **3. Load** (`go test -tags load ./...`, numbers written to BENCH.md)
 - Clients use keep-alive. Without it, two hops of TIME_WAIT at this rate exhaust the Mac's 16,384 ephemeral ports.
-- 500 requests/s for 60 s, mixed sizes, while 20 `px ls` processes with filters run in parallel against the same instance:
+- 500 requests/s for 60 s, mixed sizes, while 20 `px ls` processes with filters run in parallel against the same target:
   - no request is lost: the store's count equals the number sent;
   - no CLI gets a "database is locked" error;
   - p50 overhead under 5 ms, measured as the same keep-alive client and server, direct versus through px, in the same run.
@@ -483,8 +490,8 @@ All of these must pass, with their output shown.
 - Use the private copy of Chrome for Testing at `.chrome/Google Chrome for Testing.app` in the repo (gitignored; copied from Playwright's cache, which other agents share). Branded Chrome 137 and later ignores `--load-extension`. Launch it with chromedp's exec allocator, a new temporary `--user-data-dir` per run and `--remote-debugging-port=0`; never attach to a running browser, kill Chrome by name, or open URLs in the default browser. Drive it with chromedp: a temporary `--user-data-dir`, `--load-extension=extension`, and `--ignore-certificate-errors-spki-list=<px ca hash>`.
 - Chrome sends loopback addresses direct and leaves name resolution to the proxy, so serve the test page on this Mac's non-loopback IP, or use a public SSE endpoint.
 - It shows:
-  - a new profile's label is a random `adjective_noun`, and the extension is on with the fallback off;
-  - the popup shows the instance name, and with px stopped it shows the `px start` hint;
+  - a new profile has no target and a random `adjective_noun` label, and the extension is on with the fallback off; with no target the badge shows `SET`, the page doesn't load, and px records nothing;
+  - the popup names an unknown target's fix, then `px target t on …` for one px has, and with px stopped it shows the `px start` hint;
   - with px stopped and the fallback off, a page fails with `ERR_PROXY_CONNECTION_FAILED` and the proxy stays set;
   - with the fallback on, a page loads directly while px is stopped (badge `DOWN`), the next page load after px starts sets the proxy again (badge `ON`), and a page load that fails because px stopped is reloaded directly;
   - the traffic carries the label;

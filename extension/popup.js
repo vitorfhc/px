@@ -1,42 +1,45 @@
 const $ = (id) => document.getElementById(id);
 const labelRule = /^[A-Za-z0-9._+-]{1,64}$/;
+const targetRule = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/;
+let port = 8090;
 
-// px answers GET / on its own port with its instance name. A check for a
-// port no longer in the field is dropped, so typing can't show a stale answer.
-async function check(port) {
-  const show = (text) => Number($("port").value) === port && ($("status").textContent = text);
+// px answers GET / with its targets, so the popup can say whether this
+// profile's target exists.
+async function check() {
+  const target = $("target").value;
+  const show = (text) => $("target").value === target && ($("status").textContent = text);
   try {
     const r = await fetch(`http://127.0.0.1:${port}/`, { cache: "no-store" });
-    show(`px instance ${(await r.json()).instance} on 127.0.0.1:${port}`);
+    const { targets } = await r.json();
+    show(!target ? "type a target: px ps lists them"
+      : targets.includes(target) ? `px target ${target} on 127.0.0.1:${port}`
+      : `px has no target ${target}: px target add ${target}`);
   } catch {
-    show(`nothing answers on 127.0.0.1:${port}: run px ps, then px start NAME`);
+    show(`nothing answers on 127.0.0.1:${port}: run px start`);
   }
 }
 
-chrome.storage.local.get(["on", "port", "fallback"]).then(async (s) => {
-  s = { on: true, port: 8090, fallback: false, ...s };
+chrome.storage.local.get(["on", "testPort", "fallback", "target"]).then(async (s) => {
+  s = { on: true, testPort: 8090, fallback: false, target: "", ...s };
+  port = s.testPort;
   $("label").value = await savedLabel();
-  $("port").value = s.port;
+  $("target").value = s.target;
   $("on").checked = s.on;
   $("fallback").checked = s.fallback;
   notes();
-  check(s.port);
+  check();
 });
 
-$("label").oninput = () => {
-  const ok = labelRule.test($("label").value);
-  $("label").classList.toggle("bad", !ok);
-  $("label-note").textContent = ok
-    ? "A new label applies after quitting Chrome (⌘Q) or opening chrome://restart, which restarts every profile."
-    : "1 to 64 of A-Z a-z 0-9 . _ + - (no @)";
-  if (ok) chrome.storage.local.set({ label: $("label").value });
-};
-$("port").oninput = () => {
-  const port = Number($("port").value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return;
-  chrome.storage.local.set({ port });
-  check(port);
-};
+// Saves a field once it passes its rule; an empty target is saved too.
+const field = (id, rule, bad, after) => ($(id).oninput = () => {
+  const v = $(id).value, ok = rule.test(v) || (id === "target" && v === "");
+  $(id).classList.toggle("bad", !ok);
+  $(id + "-note").textContent = ok ? $(id + "-note").dataset.text : bad;
+  if (ok) chrome.storage.local.set({ [id]: v }).then(after);
+});
+for (const id of ["target", "label"]) $(id + "-note").dataset.text = $(id + "-note").textContent;
+field("target", targetRule, "1 to 64 of A-Z a-z 0-9 . _ -", check);
+field("label", labelRule, "1 to 64 of A-Z a-z 0-9 . _ + - (no @)");
 const notes = () => {
   $("on-note").textContent = $("on").checked
     ? "Every request from this Chrome profile goes through px. Untick to browse directly."

@@ -86,7 +86,7 @@ func openWrite(dir string) (*sql.DB, error) {
 func openRead(dir string) (*sql.DB, error) {
 	p := filepath.Join(dir, "px.db")
 	if _, err := os.Stat(p); err != nil {
-		return nil, usage("no store in %s yet: px start %s", dir, filepath.Base(dir))
+		return nil, usage("no store in %s yet: px target add %s", dir, filepath.Base(dir))
 	}
 	return sql.Open("sqlite", dsn(p, "mode=ro&_pragma=busy_timeout(10000)"))
 }
@@ -209,6 +209,9 @@ func (w *writer) begin(r *row, reqHeaders string) int64 {
 	defer w.mu.Unlock()
 	r.id = w.nextID
 	w.nextID++
+	if w.closed { // px is stopping: the row isn't stored
+		return r.id
+	}
 	c := *r
 	w.ops = append(w.ops, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO requests(id,start_ms,label,proto,scheme,host,port,method,path,query) VALUES(?,?,?,?,?,?,?,?,?,?)`,

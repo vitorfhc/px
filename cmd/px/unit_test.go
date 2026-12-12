@@ -199,7 +199,7 @@ func TestWSFrames(t *testing.T) {
 		stream = append(stream, f...)
 	}
 	orig := append([]byte(nil), stream...)
-	d := &wsDir{rec: &wsRec{p: &proxy{dir: dir, w: w}, id: 1, start: time.Now()}}
+	d := &wsDir{rec: &wsRec{tg: &target{dir: dir, w: w}, id: 1, start: time.Now()}}
 	for i := 0; i < len(stream); i += 7 {
 		d.Write(stream[i:min(i+7, len(stream))])
 	}

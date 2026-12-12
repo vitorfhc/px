@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -49,7 +50,7 @@ func TestEnvRoutesTools(t *testing.T) {
 		"python": `python3 -c "import requests; print(requests.get('` + s.URL + `/python').text)"`,
 	}
 	for tool, run := range tools {
-		out, err := p.sh(`eval "$(px env --label `+tool+`)" && `+run, "PX_INSTANCE=")
+		out, err := p.sh(`eval "$(px env --label `+tool+`)" && `+run, "PX_TARGET=")
 		if err != nil || !strings.Contains(out, "hello /"+tool) {
 			t.Errorf("%s: %v\n%s", tool, err, out)
 			continue
@@ -65,7 +66,7 @@ func TestEnvRoutesTools(t *testing.T) {
 	}
 
 	// Without --label, px env picks a random adjective_noun and says so on stderr.
-	out, err := p.sh(`eval "$(px env)" && curl -sS `+s.URL+`/random && echo " label=$PX_LABEL"`, "PX_INSTANCE=")
+	out, err := p.sh(`eval "$(px env)" && curl -sS `+s.URL+`/random && echo " label=$PX_LABEL"`, "PX_TARGET=")
 	m := regexp.MustCompile(` label=([a-z]+_[a-z]+)\n`).FindStringSubmatch(out)
 	if err != nil || m == nil || !strings.Contains(out, "hello /random") ||
 		!strings.Contains(out, "px: label "+m[1]+", picked at random: pass --label "+m[1]+" to keep it\n") {
@@ -78,16 +79,22 @@ func TestEnvRoutesTools(t *testing.T) {
 		}
 	}
 	// It keeps a PX_LABEL already set, and picks nothing.
-	if out, err := p.sh(`eval "$(px env)" && echo "label=$PX_LABEL"`, "PX_INSTANCE=", "PX_LABEL=keep"); err != nil || !strings.HasSuffix(out, "\nlabel=keep\n") || strings.Contains(out, "random") {
+	if out, err := p.sh(`eval "$(px env)" && echo "label=$PX_LABEL"`, "PX_TARGET=", "PX_LABEL=keep"); err != nil || !strings.HasSuffix(out, "\nlabel=keep\n") || strings.Contains(out, "random") {
 		t.Errorf("px env with PX_LABEL=keep: %v %q", err, out)
 	}
 
+	// It names the target as the proxy username and exports PX_TARGET.
+	if out, err := p.sh(`px env --label me`, "PX_TARGET="); err != nil || !strings.Contains(out, fmt.Sprintf("export https_proxy=http://t:me@127.0.0.1:%d\n", p.port)) ||
+		!strings.Contains(out, "export PX_TARGET=t\n") || !strings.Contains(out, "px: target t\n") {
+		t.Errorf("px env lines: %v\n%s", err, out)
+	}
+
 	// A failed px env stops the && chain.
-	out, _ = p.sh(`eval "$(px env --label t -i nosuch)" && echo RAN`)
+	out, _ = p.sh(`eval "$(px env --label t -t nosuch)" && echo RAN`)
 	if strings.Contains(out, "RAN") {
 		t.Errorf("curl ran after px env failed: %s", out)
 	}
-	if out, _ := p.sh(`px env -i nosuch --label t 2>/dev/null`); out != "false\n" {
+	if out, _ := p.sh(`px env -t nosuch --label t 2>/dev/null`); out != "false\n" {
 		t.Errorf("px env on error printed %q", out)
 	}
 }
@@ -186,19 +193,22 @@ func TestStartStopPs(t *testing.T) {
 	home := newHome(t)
 	p := &pxi{t: t, home: home, name: "acme"}
 	port := freePort(t)
-	out := p.pxOK("start", "acme", "--port", strconv.Itoa(port), "--no-mirror")
-	if !strings.Contains(out, fmt.Sprintf("instance acme on 127.0.0.1:%d, pid ", port)) || !strings.Contains(out, `eval "$(px env -i acme --label me)"`) {
+	out := p.pxOK("start", "--port", strconv.Itoa(port), "--no-mirror")
+	if !strings.HasPrefix(out, fmt.Sprintf("px on 127.0.0.1:%d, pid ", port)) || !strings.Contains(out, "targets: none yet: px target add NAME") ||
+		!strings.Contains(out, `eval "$(px env -t NAME --label me)"`) {
 		t.Errorf("start printed:\n%s", out)
 	}
-	defer p.px("stop", "acme")
+	defer p.px("stop")
+	p.pxOK("target", "add", "acme")
 	// Joining says the running daemon's mirror state, and which flags wait for its next start.
-	again, errs, _ := p.px("start", "acme", "--port", "1")
+	again, errs, _ := p.px("start", "--port", "1")
 	if strings.Split(again, "\n")[0] != strings.Split(out, "\n")[0] || !strings.Contains(again, "mirror: off") ||
+		!strings.Contains(again, "targets: acme\n") || !strings.Contains(again, `eval "$(px env -t acme --label me)"`) ||
 		!strings.Contains(errs, "apply when it next starts") {
 		t.Errorf("second start printed:\n%s%s", again, errs)
 	}
 	ps := p.pxOK("ps")
-	if !strings.Contains(ps, "acme  running  "+strconv.Itoa(port)) {
+	if !strings.HasPrefix(ps, fmt.Sprintf("px running on 127.0.0.1:%d, pid ", port)) || !strings.Contains(ps, "\nacme  0  ") {
 		t.Errorf("ps:\n%s", ps)
 	}
 	// --follow returns.
@@ -207,10 +217,13 @@ func TestStartStopPs(t *testing.T) {
 	if code != 0 || time.Since(start) > 4*time.Second || !strings.Contains(errs, "0 matches in 2s") {
 		t.Errorf("--follow 2s: %d %v %s", code, time.Since(start), errs)
 	}
-	if out := p.pxOK("stop", "acme"); !strings.HasPrefix(out, "stopped acme") {
+	if _, errs, code := p.px("stop", "acme"); code != 2 || !strings.Contains(errs, "px stop takes no arguments") {
+		t.Errorf("stop NAME: %d %s", code, errs)
+	}
+	if out := p.pxOK("stop"); !strings.HasPrefix(out, "stopped px") {
 		t.Errorf("stop: %s", out)
 	}
-	if ps := p.pxOK("ps"); !strings.Contains(ps, "acme  stopped") {
+	if ps := p.pxOK("ps"); !strings.HasPrefix(ps, "px stopped") || !strings.Contains(ps, "\nacme  ") {
 		t.Errorf("ps after stop:\n%s", ps)
 	}
 	// Two agents starting it at once both join the one daemon.
@@ -220,24 +233,110 @@ func TestStartStopPs(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			outs[i], _, codes[i] = p.px("start", "acme")
+			outs[i], _, codes[i] = p.px("start", "--port", strconv.Itoa(port))
 		}()
 	}
 	wg.Wait()
 	if codes[0] != 0 || codes[1] != 0 || strings.Split(outs[0], "\n")[0] != strings.Split(outs[1], "\n")[0] {
 		t.Errorf("concurrent starts: exit %v\n%s\n%s", codes, outs[0], outs[1])
 	}
-	p.pxOK("stop", "acme")
-	// A saved port in use: exit 2 with the fix.
+	p.pxOK("stop")
+	// The port in use: exit 2 with the fix.
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	_, errs, code = p.px("start", "acme")
-	if code != 2 || !strings.Contains(errs, fmt.Sprintf("port %d is in use: px start acme --port ", port)) {
-		t.Errorf("start on a busy saved port: %d %s", code, errs)
+	_, errs, code = p.px("start", "--port", strconv.Itoa(port))
+	if code != 2 || !strings.Contains(errs, fmt.Sprintf("port %d is in use: px ps, or px start --port N", port)) {
+		t.Errorf("start on a busy port: %d %s", code, errs)
 	}
+}
+
+// The folders of the px that ran one daemon per instance become targets,
+// traffic kept; one whose old daemon still runs blocks the move.
+func TestMigrateInstances(t *testing.T) {
+	p := startPx(t, "--no-mirror")
+	s := tlsServer(t, http.HandlerFunc(echoHandler), true)
+	resp, err := p.client("old", true).Get(s.URL + "/kept")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	p.lastID()
+	p.stop()
+	// Make the home look like the old layout: instances/acme with instance.json and a lock.
+	inst := filepath.Join(p.home, "instances", "acme")
+	if err := os.MkdirAll(filepath.Dir(inst), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(p.home, "targets", "t"), inst); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(inst, "target.json"))
+	os.WriteFile(filepath.Join(inst, "instance.json"), []byte(`{"port": 8091, "mirror": "/tmp/acme-mirror"}`), 0600)
+	lock, err := os.OpenFile(filepath.Join(inst, "lock"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+	// An old prune holds the lock with the file emptied: no pid to kill.
+	if _, errs, code := p.px("serve", "--port", strconv.Itoa(p.port)); code != 2 || !strings.Contains(errs, "an old px prune is working on instance acme: px start when it ends") {
+		t.Errorf("serve with an old prune running: %d %s", code, errs)
+	}
+	lock.WriteString("4242\n")
+	if _, errs, code := p.px("serve", "--port", strconv.Itoa(p.port)); code != 2 || !strings.Contains(errs, "an old px instance acme is running (pid 4242): kill 4242, then px start") {
+		t.Errorf("serve with an old instance running: %d %s", code, errs)
+	}
+	lock.Close()
+	p.name = "acme"
+	p.serve("--no-mirror")
+	if _, err := os.Stat(filepath.Join(p.home, "instances")); !os.IsNotExist(err) {
+		t.Errorf("instances/ is still there: %v", err)
+	}
+	b, _ := os.ReadFile(filepath.Join(p.home, "targets", "acme", "target.json"))
+	if !strings.Contains(string(b), `"mirror": "/tmp/acme-mirror"`) {
+		t.Errorf("target.json: %s", b)
+	}
+	for _, f := range []string{"instance.json", "lock"} {
+		if _, err := os.Stat(filepath.Join(p.home, "targets", "acme", f)); !os.IsNotExist(err) {
+			t.Errorf("%s is left in the target: %v", f, err)
+		}
+	}
+	if ls := p.pxOK("ls", "-t", "acme"); !strings.Contains(ls, "/kept") || !strings.Contains(ls, "  old  ") {
+		t.Errorf("the old traffic:\n%s", ls)
+	}
+	resp, err = p.client("new", true).Get(s.URL + "/after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	p.lastID()
+	if ls := p.pxOK("ls"); strings.Count(ls, "\n") != 2 {
+		t.Errorf("acme after the move:\n%s", ls)
+	}
+
+	// A target that can't open doesn't stop px: its requests get 502.
+	p.stop()
+	broken := filepath.Join(p.home, "targets", "broken")
+	os.MkdirAll(broken, 0700)
+	os.WriteFile(filepath.Join(broken, "target.json"), []byte("{"), 0600)
+	p.serve("--no-mirror")
+	bad := &pxi{t: t, home: p.home, name: "broken", port: p.port}
+	if _, err := bad.client("me", true).Get(s.URL + "/x"); err == nil || !strings.Contains(err.Error(), "px can't open target broken") {
+		t.Errorf("a request to the broken target: %v", err)
+	}
+	if _, errs, code := p.px("target", "add", "broken"); code == 0 || !strings.Contains(errs, "target.json") {
+		t.Errorf("target add over a broken target.json: %d %s", code, errs)
+	}
+	if b, _ := os.ReadFile(filepath.Join(broken, "target.json")); string(b) != "{" {
+		t.Errorf("target add rewrote the broken target.json: %q", b)
+	}
+	resp, err = p.client("again", true).Get(s.URL + "/again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
 }
 
 func TestFollowAndLimits(t *testing.T) {
@@ -286,7 +385,7 @@ func TestHelp(t *testing.T) {
 	p := &pxi{t: t, home: newHome(t)}
 	main, _, _ := p.px("--help")
 	if n := strings.Count(main, "\n"); n > 60 || !strings.Contains(main, "CONNECT tunnel failed, response 407") ||
-		!strings.HasPrefix(strings.Split(main, "Commands")[0][strings.Index(main, "\n  -i"):], "\n  -i NAME") {
+		!strings.HasPrefix(strings.Split(main, "Commands")[0][strings.Index(main, "\n  -t"):], "\n  -t NAME") {
 		t.Errorf("px --help: %d lines\n%s", n, main)
 	}
 	for _, c := range commands {
@@ -304,9 +403,13 @@ func TestHelp(t *testing.T) {
 			t.Errorf("px %s --help has fewer than 3 examples", c.name)
 		}
 		fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
-		fs.String("i", "", "")
+		fs.String("t", "", "")
 		c.setup(fs)
 		fs.VisitAll(func(f *flag.Flag) {
+			// px start, serve and stop act on px itself, every target with it.
+			if f.Name == "t" && (c.name == "start" || c.name == "serve" || c.name == "stop") {
+				return
+			}
 			if !strings.Contains(h, "-"+f.Name) {
 				t.Errorf("px %s --help doesn't list -%s", c.name, f.Name)
 			}
@@ -316,6 +419,7 @@ func TestHelp(t *testing.T) {
 
 func TestCAImport(t *testing.T) {
 	p := &pxi{t: t, home: newHome(t), name: "t", port: freePort(t)}
+	p.pxOK("target", "add", "t")
 	dir := t.TempDir()
 	write := func(name, typ string, der []byte) string {
 		f := filepath.Join(dir, name)
@@ -373,7 +477,7 @@ func TestCAImport(t *testing.T) {
 func TestManyHosts(t *testing.T) {
 	p := startPx(t, "--no-mirror")
 	p.stop()
-	db, err := openWrite(filepath.Join(p.home, "instances", "t"))
+	db, err := openWrite(filepath.Join(p.home, "targets", "t"))
 	if err != nil {
 		t.Fatal(err)
 	}

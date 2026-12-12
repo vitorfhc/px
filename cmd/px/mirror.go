@@ -49,7 +49,7 @@ type change struct {
 // queue, formatting in a child process.
 type mirror struct {
 	dir     string
-	inst    string // the instance folder, where the body store is
+	tgdir   string // the target folder, where the body store is
 	root    *os.Root
 	w       *writer
 	exe     string
@@ -57,6 +57,7 @@ type mirror struct {
 	wg      sync.WaitGroup
 	changes chan change
 	stopc   chan struct{}
+	halting sync.Once
 	done    chan struct{}
 	repo    *git.Repository
 
@@ -65,19 +66,19 @@ type mirror struct {
 	seen map[string]bool   // url + hash already processed
 }
 
-const mirrorReadme = `# px mirror of instance %s
+const mirrorReadme = `# px mirror of target %s
 
 The JS and HTML px saw, formatted, in a git repo that keeps every version.
 - Folder: the host, lowercased, characters outside a-z 0-9 . - as _, plus _PORT unless 80 or 443.
 - File: the URL path without its query; .js or .html is added unless it ends in .js/.mjs or .html/.htm; a path ending in / is index.js or index.html.
 - NAME.inline-N.js is page NAME's Nth inline script, empty once the page has fewer. HTML is mirrored only when a browser loaded it as a page or iframe.
 - Old versions: git log --oneline -5 -- FILE, then git show COMMIT:FILE (a checkout would leave an old file looking current).
-- The requests behind a file: px -i %s static info FILE
+- The requests behind a file: px -t %s static info FILE
 - Long minified lines: rg -o '.{0,80}X.{0,80}' FILE
 `
 
-func startMirror(in *instance, w *writer, db *sql.DB) (*mirror, error) {
-	dir := in.mirrorDir()
+func startMirror(tg *target, w *writer, db *sql.DB) (*mirror, error) {
+	dir := tg.mirrorDir()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -85,21 +86,27 @@ func startMirror(in *instance, w *writer, db *sql.DB) (*mirror, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &mirror{dir: dir, inst: in.dir, w: w, exe: exe, changes: make(chan change, 1000),
+	m := &mirror{dir: dir, tgdir: tg.dir, w: w, exe: exe, changes: make(chan change, 1000),
 		stopc: make(chan struct{}), done: make(chan struct{}), cur: map[string]string{}, seen: map[string]bool{}}
 	m.repo, err = git.PlainOpen(dir)
-	if errors.Is(err, git.ErrRepositoryNotExists) {
-		if m.repo, err = git.PlainInit(dir, false); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(fmt.Sprintf(mirrorReadme, in.name, in.name)), 0644); err != nil {
+	isNew := errors.Is(err, git.ErrRepositoryNotExists)
+	if isNew {
+		m.repo, err = git.PlainInit(dir, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Written when the mirror is new, and again when px's own README changed,
+	// as for a mirror from before targets. A README px didn't write stays.
+	readme := fmt.Sprintf(mirrorReadme, tg.name, tg.name)
+	old, _ := os.ReadFile(filepath.Join(dir, "README.md"))
+	if isNew || string(old) != readme && bytes.HasPrefix(old, []byte("# px mirror of ")) {
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(readme), 0644); err != nil {
 			return nil, err
 		}
 		if _, err := m.commit(map[string]change{"README.md": {path: "README.md"}}); err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
 	}
 	if m.root, err = os.OpenRoot(dir); err != nil {
 		return nil, err
@@ -125,9 +132,14 @@ func startMirror(in *instance, w *writer, db *sql.DB) (*mirror, error) {
 	return m, nil
 }
 
+// halt tells the workers to stop after the job in hand; stop waits for them.
+// px halts every mirror before waiting on one, so shutdown waits for one
+// round of jobs, not one per target.
+func (m *mirror) halt() { m.halting.Do(func() { close(m.stopc) }) }
+
 // stop commits what has changed, jobs in progress included; queued jobs are dropped.
 func (m *mirror) stop() {
-	close(m.stopc)
+	m.halt()
 	m.wg.Wait()
 	close(m.changes)
 	<-m.done
@@ -135,8 +147,8 @@ func (m *mirror) stop() {
 
 // mirrorJob queues a finished 2xx response that is JS, or HTML a browser
 // loaded as a page, so fuzzing a single-page app doesn't mirror every path.
-func (p *proxy) mirrorJob(r *row, dest string) {
-	if p.m == nil || r.status < 200 || r.status > 299 || r.respHash == "" {
+func (tg *target) mirrorJob(r *row, dest string) {
+	if tg.m == nil || r.status < 200 || r.status > 299 || r.respHash == "" {
 		return
 	}
 	ct := strings.ToLower(r.ctype)
@@ -149,9 +161,9 @@ func (p *proxy) mirrorJob(r *row, dest string) {
 	h := fnv.New32a()
 	h.Write([]byte(file))
 	select {
-	case p.m.jobs[h.Sum32()%uint32(len(p.m.jobs))] <- mirrorJob{id: r.id, url: r.url(), file: file, hash: r.respHash, cenc: r.cenc, js: js}:
+	case tg.m.jobs[h.Sum32()%uint32(len(tg.m.jobs))] <- mirrorJob{id: r.id, url: r.url(), file: file, hash: r.respHash, cenc: r.cenc, js: js}:
 	default:
-		p.w.count("mirror_dropped")
+		tg.w.count("mirror_dropped")
 	}
 }
 
@@ -245,7 +257,7 @@ func (m *mirror) process(j mirrorJob) {
 // load decodes a stored body, counting while decoding so a decompression
 // bomb stops at the limit.
 func (m *mirror) load(j mirrorJob) ([]byte, error) {
-	rc, err := openBody(m.inst, j.hash)
+	rc, err := openBody(m.tgdir, j.hash)
 	if err != nil {
 		return nil, err
 	}
@@ -264,13 +276,22 @@ func (m *mirror) load(j mirrorJob) ([]byte, error) {
 	return b, nil
 }
 
+// formatting caps the px fmt children across every target's mirror.
+var formatting = make(chan struct{}, max(1, runtime.NumCPU()/4))
+
 // format runs px fmt in a child, killed after 10 s: hostile JS can end
-// esbuild with a stack overflow no recover catches. On failure the original
-// is written.
+// esbuild with a stack overflow no recover catches. On failure, or when px
+// stops before a slot frees, the original is written.
 func (m *mirror) format(kind string, b []byte) []byte {
 	if len(b) > maxFormat {
 		return b
 	}
+	select {
+	case formatting <- struct{}{}:
+	case <-m.stopc:
+		return b
+	}
+	defer func() { <-formatting }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.exe, "fmt", kind)

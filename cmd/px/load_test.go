@@ -167,7 +167,7 @@ func loadRate(t *testing.T) {
 	lsWG.Wait()
 	time.Sleep(500 * time.Millisecond)
 
-	db, err := openRead(filepath.Join(p.home, "instances", p.name))
+	db, err := openRead(filepath.Join(p.home, "targets", p.name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func loadBig(t *testing.T) {
 		}
 	}()
 	bodyFiles := func() int {
-		m, _ := filepath.Glob(filepath.Join(p.home, "instances", p.name, "bodies", "*", "*.zst"))
+		m, _ := filepath.Glob(filepath.Join(p.home, "targets", p.name, "bodies", "*", "*.zst"))
 		return len(m)
 	}
 	var times []time.Duration
@@ -264,9 +264,9 @@ func loadBig(t *testing.T) {
 func loadStore(t *testing.T) {
 	const rows, hosts = 1000000, 300
 	home := newHome(t)
-	dir := filepath.Join(home, "instances", "big")
+	dir := filepath.Join(home, "targets", "big")
 	os.MkdirAll(dir, 0700)
-	os.WriteFile(filepath.Join(dir, "instance.json"), []byte(`{"port": 1}`), 0600)
+	os.WriteFile(filepath.Join(dir, "target.json"), []byte(`{}`), 0600)
 	db, err := openWrite(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +313,7 @@ func loadStore(t *testing.T) {
 		var out string
 		for i := 0; i < 6; i++ {
 			s := time.Now()
-			o, errs, code := p.px(append([]string{"-i", "big", "ls"}, args...)...)
+			o, errs, code := p.px(append([]string{"-t", "big", "ls"}, args...)...)
 			ds = append(ds, time.Since(s))
 			if code != 0 {
 				t.Fatalf("px ls %v: %s", args, errs)

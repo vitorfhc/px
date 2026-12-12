@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,24 +24,29 @@ import (
 )
 
 type proxy struct {
-	name  string
 	port  int
-	dir   string
 	ca    *authority
-	w     *writer
-	m     *mirror
+	rg    *registry
 	plain *http.Transport
 	srv   *http.Server
 	inner *chanListener
 	conns sync.Map // net.Conn pushed to inner -> *tunnel
 
 	mu      sync.Mutex
-	flights map[int64]time.Time
+	flights map[flight]time.Time
 	stopped bool
 }
 
-// tunnel is what a CONNECT (or one plain proxy request) knows about its target.
+// flight is a request in progress; ids repeat across targets' stores.
+type flight struct {
+	tg *target
+	id int64
+}
+
+// tunnel is what a CONNECT (or one plain proxy request) knows: the px target
+// and label its client sent, and the server it goes to.
 type tunnel struct {
+	tg      *target
 	label   string
 	scheme  string
 	host    string
@@ -84,10 +88,10 @@ var allSuites = func() []uint16 {
 	return ids
 }()
 
-func newProxy(name string, port int, dir string, ca *authority, w *writer, m *mirror) *proxy {
-	p := &proxy{name: name, port: port, dir: dir, ca: ca, w: w, m: m,
+func newProxy(port int, ca *authority, rg *registry) *proxy {
+	p := &proxy{port: port, ca: ca, rg: rg,
 		inner:   &chanListener{ch: make(chan net.Conn), done: make(chan struct{})},
-		flights: map[int64]time.Time{}}
+		flights: map[flight]time.Time{}}
 	p.plain = &http.Transport{
 		Proxy:               nil,
 		DisableCompression:  true,
@@ -135,8 +139,8 @@ func (p *proxy) stop() {
 	p.mu.Lock()
 	p.stopped = true
 	now := time.Now()
-	for id, start := range p.flights {
-		p.w.finish(row{id: id, end: now.UnixMilli(), dur: now.Sub(start).Milliseconds(), state: "aborted"}, "", nil)
+	for f, start := range p.flights {
+		f.tg.w.finish(row{id: f.id, end: now.UnixMilli(), dur: now.Sub(start).Milliseconds(), state: "aborted"}, "", nil)
 	}
 	p.mu.Unlock()
 }
@@ -193,7 +197,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.direct(w, r)
 		return
 	}
-	label, ok := p.auth(w, r)
+	tg, label, ok := p.auth(w, r)
 	if !ok {
 		return
 	}
@@ -202,10 +206,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		def = 443
 	}
 	host, port := splitHostPort(r.URL.Host, def)
-	p.forward(w, r, &tunnel{label: label, scheme: r.URL.Scheme, host: host, port: port, tr: p.plain})
+	p.forward(w, r, &tunnel{tg: tg, label: label, scheme: r.URL.Scheme, host: host, port: port, tr: p.plain})
 }
 
-// direct answers requests to px's own port: GET / says which instance this is.
+// direct answers requests to px's own port: GET / says this is px, and
+// which targets it has.
 func (p *proxy) direct(w http.ResponseWriter, r *http.Request) {
 	port := strconv.Itoa(p.port)
 	if r.Host != "127.0.0.1:"+port && r.Host != "localhost:"+port {
@@ -216,43 +221,70 @@ func (p *proxy) direct(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "px: only GET / is answered here", http.StatusBadRequest)
 		return
 	}
+	names := targetNames(listTargets())
+	if names == nil {
+		names = []string{}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
-		Px       string `json:"px"`
-		Instance string `json:"instance"`
-		Port     int    `json:"port"`
-	}{version, p.name, p.port})
+		Px      string   `json:"px"`
+		Port    int      `json:"port"`
+		Pid     int      `json:"pid"`
+		Targets []string `json:"targets"`
+	}{version, p.port, os.Getpid(), names})
 }
 
 var labelRE = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 
-// auth reads the label from Proxy-Authorization, or answers 407 with a hint.
-func (p *proxy) auth(w http.ResponseWriter, r *http.Request) (string, bool) {
+// auth reads target:label from Proxy-Authorization (the target as the
+// username, the label as the password), or answers 407 with a hint.
+func (p *proxy) auth(w http.ResponseWriter, r *http.Request) (*target, string, bool) {
+	hint := fmt.Sprintf(`px needs TARGET:LABEL as proxy credentials: curl -x http://acme:me@127.0.0.1:%d ... or eval "$(px env -t acme --label me)"`, p.port)
+	code := http.StatusProxyAuthRequired
 	a := r.Header.Get("Proxy-Authorization")
 	if len(a) > 6 && strings.EqualFold(a[:6], "basic ") {
 		if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(a[6:])); err == nil {
-			user, _, _ := strings.Cut(string(b), ":")
-			if labelRE.MatchString(user) {
-				return user, true
+			name, label, _ := strings.Cut(string(b), ":")
+			tg, err := p.rg.get(name)
+			switch {
+			case errors.Is(err, errNoTarget):
+				hint = fmt.Sprintf("px has no target %s: px target add %s", name, name)
+				if d := diskName(name); d != "" && d != name {
+					hint = fmt.Sprintf("px has no target %s, but %s: names differ in case only", name, d)
+				}
+				if checkName(name) != nil {
+					hint = fmt.Sprintf("bad target %q: the proxy username is the target, 1-64 of [A-Za-z0-9._-]", name)
+				}
+			case err != nil:
+				log.Printf("target %s: %v", name, err)
+				hint, code = fmt.Sprintf("px can't open target %s: %v", name, err), http.StatusBadGateway
+			case !labelRE.MatchString(label):
+				hint = fmt.Sprintf("bad label %q: the proxy password is the label, 1-64 of [A-Za-z0-9._+-]", label)
+			default:
+				return tg, label, true
 			}
 		}
 	}
-	hint := fmt.Sprintf(`px needs a label: curl -x http://agentA:x@127.0.0.1:%d ... or eval "$(px env --label agentA)"`, p.port)
-	body := hint + "\nA label is the proxy username: 1-64 of [A-Za-z0-9._+-].\n"
+	hint = strings.NewReplacer("\r", " ", "\n", " ").Replace(hint)
+	body := hint + "\nThe proxy username is the target (px target add NAME), the password the label (1-64 of [A-Za-z0-9._+-]).\n"
 	conn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
-		return "", false
+		return nil, "", false
 	}
 	defer conn.Close()
-	fmt.Fprintf(brw, "HTTP/1.1 407 %s\r\nProxy-Authenticate: Basic realm=\"px\"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", hint, len(body), body)
+	auth := ""
+	if code == http.StatusProxyAuthRequired {
+		auth = "Proxy-Authenticate: Basic realm=\"px\"\r\n"
+	}
+	fmt.Fprintf(brw, "HTTP/1.1 %d %s\r\n%sContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", code, hint, auth, len(body), body)
 	brw.Flush()
-	return "", false
+	return nil, "", false
 }
 
 // connect answers 200, then peeks: a TLS ClientHello means MITM, anything
 // else is plain HTTP inside the tunnel.
 func (p *proxy) connect(w http.ResponseWriter, r *http.Request) {
-	label, ok := p.auth(w, r)
+	tg, label, ok := p.auth(w, r)
 	if !ok {
 		return
 	}
@@ -272,7 +304,7 @@ func (p *proxy) connect(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
-	t := &tunnel{label: label, host: host, port: port}
+	t := &tunnel{tg: tg, label: label, host: host, port: port}
 	var c net.Conn = &bufConn{conn, brw.Reader}
 	if b[0] == 0x16 {
 		t.scheme = "https"
@@ -435,22 +467,18 @@ func headerText(host string, h http.Header) string {
 	return b.String()
 }
 
-func (p *proxy) tmp(id int64, ext string) string {
-	return filepath.Join(p.dir, "tmp", strconv.FormatInt(id, 10)+ext)
-}
-
-func (p *proxy) track(id int64, start time.Time) bool {
+func (p *proxy) track(f flight, start time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.flights[id] = start
+	p.flights[f] = start
 	return !p.stopped
 }
 
 // untrack reports false once stop has already recorded the row as aborted.
-func (p *proxy) untrack(id int64) bool {
+func (p *proxy) untrack(f flight) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.flights, id)
+	delete(p.flights, f)
 	return !p.stopped
 }
 
@@ -502,12 +530,13 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	// The row names the server px dials; a different Host header stays in the headers.
 	rec := row{start: start.UnixMilli(), label: t.label, proto: proto, scheme: t.scheme, host: strings.ToLower(t.host),
 		port: t.port, method: r.Method, path: path, query: query}
-	id := p.w.begin(&rec, headerText(host, hdr))
-	p.track(id, start)
+	tg := t.tg
+	id := tg.w.begin(&rec, headerText(host, hdr))
+	p.track(flight{tg, id}, start)
 	rec.state = "done"
 
-	reqSink := &sink{path: p.tmp(id, ".req.part")}
-	respSink := &sink{path: p.tmp(id, ".part")}
+	reqSink := &sink{path: tg.tmp(id, ".req.part")}
+	respSink := &sink{path: tg.tmp(id, ".part")}
 	var tee *teeBody
 	end := func(times string) {
 		if tee != nil {
@@ -516,15 +545,15 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 			case <-time.After(time.Second):
 			}
 		}
-		rec.reqHash, rec.reqLen = reqSink.store(p.dir)
-		rec.respHash, rec.respLen = respSink.store(p.dir)
+		rec.reqHash, rec.reqLen = reqSink.store(tg.dir)
+		rec.respHash, rec.respLen = respSink.store(tg.dir)
 		now := time.Now()
 		rec.end, rec.dur = now.UnixMilli(), now.Sub(start).Milliseconds()
-		if !p.untrack(id) {
+		if !p.untrack(flight{tg, id}) {
 			return
 		}
 		parts := []string{reqSink.path, respSink.path}
-		p.w.finish(rec, times, func() {
+		tg.w.finish(rec, times, func() {
 			for _, f := range parts {
 				removeQuiet(f)
 			}
@@ -536,7 +565,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 		} else {
 			rec.state, rec.err = "error", err.Error()
 			msg := "px: " + err.Error() + "\n"
-			p.w.respond(id, http.StatusBadGateway, "Content-Type: text/plain; charset=utf-8\n", time.Since(start).Milliseconds(), "text/plain; charset=utf-8", "", "http")
+			tg.w.respond(id, http.StatusBadGateway, "Content-Type: text/plain; charset=utf-8\n", time.Since(start).Milliseconds(), "text/plain; charset=utf-8", "", "http")
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
 			io.WriteString(w, msg)
@@ -582,9 +611,9 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 		kind = "ws"
 	}
 	rec.status, rec.ctype, rec.cenc = resp.StatusCode, ct, resp.Header.Get("Content-Encoding")
-	p.w.respond(id, resp.StatusCode, headerText("", resp.Header), time.Since(start).Milliseconds(), ct, rec.cenc, kind)
+	tg.w.respond(id, resp.StatusCode, headerText("", resp.Header), time.Since(start).Milliseconds(), ct, rec.cenc, kind)
 	if kind == "ws" {
-		p.relay(w, r, resp, &rec, start, end)
+		p.relay(w, r, tg, resp, &rec, start, end)
 		return
 	}
 	h := w.Header()
@@ -626,7 +655,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 		}
 	}
 	if raw := headerText("", resp.Trailer); raw != "" {
-		p.w.trailers(id, raw)
+		tg.w.trailers(id, raw)
 	}
 	// An h2 stream with a Content-Length may close, and cancel the context,
 	// as soon as its last byte is written, so a full copy is done regardless.
@@ -639,7 +668,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	}
 	end(times.String())
 	if rec.state == "done" {
-		p.mirrorJob(&rec, r.Header.Get("Sec-Fetch-Dest"))
+		tg.mirrorJob(&rec, r.Header.Get("Sec-Fetch-Dest"))
 	}
 }
 

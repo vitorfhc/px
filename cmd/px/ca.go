@@ -254,7 +254,7 @@ The first command that needs the CA creates it (common name "px CA").
 Flags:
   --import CERT KEY   use another CA cert and key; checks that the key matches
                       and the cert is a CA; applies from the next px start
-  -i NAME             accepted, unused: the CA is shared by all instances
+  -t NAME             accepted, unused: the CA is shared by all targets
 
 Examples:
   px ca

@@ -3,14 +3,17 @@
 <style>
   body { font: 13px system-ui, sans-serif; width: 270px; margin: 10px; }
   label { display: block; margin-top: 8px; }
-  input[type=text], input[type=number] { width: 100%; box-sizing: border-box; }
+  input[type=text] { width: 100%; box-sizing: border-box; }
   .bad { outline: 2px solid #c22; }
   small { color: #666; display: block; }
+  small + small { margin-top: 4px; }
   #status { margin-top: 10px; }
 </style>
+<label>Target <input id="target" type="text" spellcheck="false" placeholder="acme"></label>
+<small id="target-note">The px target this profile's traffic goes to. px ps lists them; px target add NAME adds one.</small>
 <label>Label <input id="label" type="text" spellcheck="false"></label>
-<small id="label-note">A new label applies after quitting Chrome (⌘Q) or opening chrome://restart, which restarts every profile.</small>
-<label>Port <input id="port" type="number" min="1" max="65535"></label>
+<small id="label-note">Tells this profile apart within the target, for example one per account.</small>
+<small>A changed target or label applies after quitting Chrome (⌘Q) or opening chrome://restart, which restarts every profile.</small>
 <label><input id="on" type="checkbox"> <b>px is on</b>: send this profile's traffic through px</label>
 <small id="on-note"></small>
 <label><input id="fallback" type="checkbox"> Browse directly while px isn't running</label>

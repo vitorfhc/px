@@ -57,7 +57,7 @@ func freePort(t testing.TB) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-// pxi is one px daemon under test.
+// pxi is one px daemon under test, and the target its clients use.
 type pxi struct {
 	t    testing.TB
 	home string
@@ -76,8 +76,11 @@ func newHome(t testing.TB) string {
 	return h
 }
 
+// startPx starts px in a new home with one target, t, whose name every
+// client sends as the proxy username.
 func startPx(t testing.TB, args ...string) *pxi {
 	p := &pxi{t: t, home: newHome(t), name: "t", port: freePort(t)}
+	p.pxOK("target", "add", p.name)
 	p.serve(args...)
 	return p
 }
@@ -85,7 +88,7 @@ func startPx(t testing.TB, args ...string) *pxi {
 func (p *pxi) serve(args ...string) {
 	p.t.Helper()
 	p.log = &bytes.Buffer{}
-	p.cmd = exec.Command(pxBin, append([]string{"serve", p.name, "--port", strconv.Itoa(p.port)}, args...)...)
+	p.cmd = exec.Command(pxBin, append([]string{"serve", "--port", strconv.Itoa(p.port)}, args...)...)
 	p.cmd.Env = p.env()
 	p.cmd.Stderr = p.log
 	if err := p.cmd.Start(); err != nil {
@@ -152,10 +155,11 @@ func (p *pxi) pxOK(args ...string) string {
 	return out
 }
 
+// proxyURL sends target p.name with the label; no label sends no credentials.
 func (p *pxi) proxyURL(label string) *url.URL {
 	u, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.port))
 	if label != "" {
-		u.User = url.UserPassword(label, "x")
+		u.User = url.UserPassword(p.name, label)
 	}
 	return u
 }
@@ -298,7 +302,7 @@ func (p *pxi) tunnel(t testing.TB, label, target string, protos []string) *tls.C
 	}
 	auth := ""
 	if label != "" {
-		auth = "Proxy-Authorization: Basic " + basic(label) + "\r\n"
+		auth = "Proxy-Authorization: Basic " + basic(p.name, label) + "\r\n"
 	}
 	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, auth)
 	br := bufio.NewReader(c)
@@ -313,8 +317,8 @@ func (p *pxi) tunnel(t testing.TB, label, target string, protos []string) *tls.C
 	return tc
 }
 
-func basic(label string) string {
-	return base64std(label + ":x")
+func basic(target, label string) string {
+	return base64std(target + ":" + label)
 }
 
 func base64std(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }

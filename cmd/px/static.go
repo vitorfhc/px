@@ -20,7 +20,7 @@ its current request id, its number of versions and its URL. info prints one
 file's URL, versions, the pages that loaded it (from the Referer header in
 history) and the mirrored files it loaded.
 
-  -i NAME      instance
+  -t NAME      target
   --host RE    the URL's host matches RE in whole (case ignored)
   --path RE    the file's path matches RE anywhere
   --limit N    lines per list (default 20)
@@ -44,11 +44,11 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 		if isSet(fs, "limit") {
 			stdout.budget = 0
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
@@ -61,7 +61,7 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 			if *limit > 0 {
 				n = *limit
 			}
-			return staticLs(db, in, *host, *path, n)
+			return staticLs(db, tg, *host, *path, n)
 		}
 		if len(args) != 2 {
 			return usage("px static info FILE|URL")
@@ -70,11 +70,11 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 		if *limit > 0 {
 			n = *limit
 		}
-		return staticInfo(db, in, args[1], n)
+		return staticInfo(db, tg, args[1], n)
 	}
 }
 
-func staticLs(db *sql.DB, in *instance, host, path string, limit int) error {
+func staticLs(db *sql.DB, tg *target, host, path string, limit int) error {
 	hostRE, err := compile("host", host, `(?i)^(?:%s)$`)
 	if err != nil {
 		return err
@@ -89,7 +89,7 @@ func staticLs(db *sql.DB, in *instance, host, path string, limit int) error {
 		return err
 	}
 	defer rows.Close()
-	note("mirror: %s", in.mirrorDir())
+	note("mirror: %s", tg.mirrorDir())
 	shown, total, cutAny := 0, 0, false
 	for rows.Next() {
 		var p, u string
@@ -127,7 +127,7 @@ func staticLs(db *sql.DB, in *instance, host, path string, limit int) error {
 
 // staticFile finds a mirrored file by its path (relative to the mirror
 // folder, or any path inside it) or by URL.
-func staticFile(db *sql.DB, in *instance, arg string) (path, u string, id int64, hash string, err error) {
+func staticFile(db *sql.DB, tg *target, arg string) (path, u string, id int64, hash string, err error) {
 	var cands []string
 	if strings.Contains(arg, "://") {
 		pu, perr := url.Parse(arg)
@@ -149,7 +149,7 @@ func staticFile(db *sql.DB, in *instance, arg string) (path, u string, id int64,
 	} else {
 		cands = append(cands, filepath.ToSlash(filepath.Clean(arg)))
 		if abs, aerr := filepath.Abs(arg); aerr == nil {
-			dir := in.mirrorDir()
+			dir := tg.mirrorDir()
 			if d, e := filepath.EvalSymlinks(dir); e == nil {
 				dir = d
 			}
@@ -186,12 +186,12 @@ func origin(s string) string {
 	return pu.Scheme + "://" + pu.Host
 }
 
-func staticInfo(db *sql.DB, in *instance, arg string, limit int) error {
-	path, u, id, hash, err := staticFile(db, in, arg)
+func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
+	path, u, id, hash, err := staticFile(db, tg, arg)
 	if err != nil {
 		return err
 	}
-	note("mirror: %s", in.mirrorDir())
+	note("mirror: %s", tg.mirrorDir())
 	stdout.printf("file: %s\nurl: %s\nrequest: %d  sha256 %s\n", path, u, id, hash)
 
 	rows, err := db.Query("SELECT commit_hash, req_id, t_ms FROM static_versions WHERE path=? ORDER BY rowid DESC", path)

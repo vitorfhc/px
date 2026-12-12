@@ -218,7 +218,7 @@ Flags:
                    and without it 20 candidate paths (--max: all)
   --sse-path P     key path in each event's JSON, array indices ignored
   --ws             WebSocket frames: direction, offset, opcode, length, payload
-  -i NAME          instance
+  -t NAME          target
 Fallback for odd SSE: px body ID | sed -n 's/^data: //p' | jq
 
 Examples:
@@ -252,11 +252,11 @@ func setupShow(fs *flag.FlagSet) func([]string) error {
 				return err
 			}
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
@@ -267,9 +267,9 @@ func setupShow(fs *flag.FlagSet) func([]string) error {
 		}
 		switch {
 		case *ws:
-			return showWS(db, in.dir, r, *max)
+			return showWS(db, tg.dir, r, *max)
 		case *sse || *sseText || *ssePath != "":
-			return showSSE(db, in.dir, r, *sseText || *ssePath != "", *ssePath, *max, isSet(fs, "max"))
+			return showSSE(db, tg.dir, r, *sseText || *ssePath != "", *ssePath, *max, isSet(fs, "max"))
 		}
 		sides := []int{0, 1}
 		if *req && !*resp {
@@ -319,7 +319,7 @@ func setupShow(fs *flag.FlagSet) func([]string) error {
 			if side == 1 && r.status == 0 {
 				continue
 			}
-			b, err := renderBody(db, in.dir, r, side, *max)
+			b, err := renderBody(db, tg.dir, r, side, *max)
 			if err != nil {
 				return err
 			}
@@ -354,7 +354,7 @@ Prints one whole body on stdout, decoded (gzip, deflate, br, zstd) unless
 Flags:
   --req     the request body (default: the response body)
   --raw     the bytes as stored, still Content-Encoded
-  -i NAME   instance
+  -t NAME   target
 
 Examples:
   px body 42 > /tmp/42.json
@@ -370,11 +370,11 @@ func setupBody(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
@@ -387,7 +387,7 @@ func setupBody(fs *flag.FlagSet) func([]string) error {
 		if *req {
 			side, cenc = 0, headerValue(getHeaders(db, id, 0), "Content-Encoding")
 		}
-		rc, partial, err := openSide(db, in.dir, r, side)
+		rc, partial, err := openSide(db, tg.dir, r, side)
 		if err != nil {
 			return err
 		}

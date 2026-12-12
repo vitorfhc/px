@@ -179,32 +179,59 @@ func TestChrome(t *testing.T) {
 	retype := func(sel, v string) chromedp.Action[chromedp.Void] {
 		return chromedp.Steps(chromedp.Evaluate[chromedp.Void](`document.querySelector("`+sel+`").select()`), chromedp.SendKeys(sel, v))
 	}
-	// A new profile starts on, without fallback, and with a random adjective_noun label.
-	if err := chromedp.Do(pop, chromedp.EmulateViewport(300, 330), chromedp.Navigate("chrome-extension://"+extID+"/popup.html")); err != nil {
+	// A new profile starts on, without fallback, with no target and a random adjective_noun label.
+	if err := chromedp.Do(pop, chromedp.EmulateViewport(300, 400), chromedp.Navigate("chrome-extension://"+extID+"/popup.html")); err != nil {
 		t.Fatal(err)
 	}
 	wait(pop, `document.getElementById("label").value !== ""`)
 	type form struct {
-		Label        string
-		On, Fallback bool
+		Target, Label string
+		On, Fallback  bool
 	}
-	f, err := chromedp.Run(pop, chromedp.Evaluate[form](`({Label: $("label").value, On: $("on").checked, Fallback: $("fallback").checked})`))
-	if err != nil || !regexp.MustCompile(`^[a-z]+_[a-z]+$`).MatchString(f.Label) || !f.On || f.Fallback {
+	f, err := chromedp.Run(pop, chromedp.Evaluate[form](`({Target: $("target").value, Label: $("label").value, On: $("on").checked, Fallback: $("fallback").checked})`))
+	if err != nil || f.Target != "" || !regexp.MustCompile(`^[a-z]+_[a-z]+$`).MatchString(f.Label) || !f.On || f.Fallback {
 		t.Fatalf("a new profile's popup: %+v, %v", f, err)
 	}
 	t.Logf("a new profile's label: %s", f.Label)
-	if err := chromedp.Do(pop, retype("#label", "gate4"), retype("#port", port)); err != nil {
+	// The port has no field (px is on 8090); this px runs on a test port.
+	if _, err := chromedp.Run(pop, chromedp.Evaluate[chromedp.Void](`chrome.storage.local.set({testPort: `+port+`})`)); err != nil {
 		t.Fatal(err)
 	}
-	wait(pop, `document.getElementById("status").textContent.includes(":`+port+`")`)
-	want := "px instance t on 127.0.0.1:" + port
-	if s := status(); s != want {
-		t.Fatalf("popup with px running: %q, want %q", s, want)
+	chromedp.Do(pop, chromedp.Reload())
+	wait(pop, `document.getElementById("status").textContent !== ""`)
+	if s := status(); s != "type a target: px ps lists them" {
+		t.Fatalf("popup with no target: %q", s)
 	}
-	t.Logf("popup, px running: %s", want)
-	shot(pop, "popup-running.png")
 	proxied := `chrome.proxy.settings.get({}).then(d => d.value.mode === "fixed_servers" && d.value.rules.singleProxy.port === ` + port + `)`
 	badge := func(want string) { t.Helper(); wait(pop, `chrome.action.getBadgeText({}).then(b => b === "`+want+`")`) }
+	wait(pop, proxied)
+	badge("SET")
+	shot(pop, "popup-no-target.png")
+	// With no target, pages fail and px records nothing: nothing goes around px.
+	page, cancelPage := chromedp.NewContext(bctx)
+	defer cancelPage()
+	chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct?n=0"))
+	if title, _ := chromedp.Run(page, chromedp.Title()); title == "direct" {
+		t.Fatal("a page loaded with no target set")
+	}
+	if ls, _, _ := p.px("ls"); ls != "" {
+		t.Fatalf("px recorded traffic with no target:\n%s", ls)
+	}
+	t.Logf("popup, no target: badge SET, and the page didn't load")
+	if err := chromedp.Do(pop, retype("#label", "gate4"), retype("#target", "nope")); err != nil {
+		t.Fatal(err)
+	}
+	wait(pop, `document.getElementById("status").textContent.includes("nope")`)
+	if s := status(); s != "px has no target nope: px target add nope" {
+		t.Fatalf("popup with an unknown target: %q", s)
+	}
+	if err := chromedp.Do(pop, retype("#target", "t")); err != nil {
+		t.Fatal(err)
+	}
+	want := "px target t on 127.0.0.1:" + port
+	wait(pop, `document.getElementById("status").textContent === "`+want+`"`)
+	t.Logf("popup, px running: %s", want)
+	shot(pop, "popup-running.png")
 	wait(pop, proxied)
 	badge("ON")
 	shot(pop, "popup-on.png")
@@ -213,14 +240,12 @@ func TestChrome(t *testing.T) {
 	p.stop()
 	chromedp.Do(pop, chromedp.Reload())
 	wait(pop, `document.getElementById("status").textContent !== ""`)
-	want = "nothing answers on 127.0.0.1:" + port + ": run px ps, then px start NAME"
+	want = "nothing answers on 127.0.0.1:" + port + ": run px start"
 	if s := status(); s != want {
 		t.Fatalf("popup with px stopped: %q, want %q", s, want)
 	}
 	t.Logf("popup, px stopped: %s", want)
 	shot(pop, "popup-stopped.png")
-	page, cancelPage := chromedp.NewContext(bctx)
-	defer cancelPage()
 	if err := chromedp.Do(page, chromedp.Navigate(plain.URL+"/direct")); err == nil || !strings.Contains(err.Error(), "ERR_PROXY_CONNECTION_FAILED") {
 		t.Fatalf("a page with px stopped and no fallback: %v, want ERR_PROXY_CONNECTION_FAILED", err)
 	}

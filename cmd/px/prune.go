@@ -11,21 +11,21 @@ import (
 
 const pruneHelp = `px prune (--before T | filters) [--dry-run]
 
-Deletes old or matching traffic from a stopped instance: the requests, their
-headers, SSE timings and WebSocket frames, then every body file no request
-uses anymore. Prints the counts and the bytes freed. The mirror keeps its
-files and history; the database reuses its freed pages for new traffic.
+Deletes old or matching traffic from a target while px is stopped: the
+requests, their headers, SSE timings and WebSocket frames, then every body
+file no request uses anymore. Prints the counts and the bytes freed. The
+mirror keeps its files and history; the database reuses its freed pages.
 
 Flags:
-  -i NAME       instance; it must be stopped (px stop NAME)
+  -t NAME       target; px must be stopped (px stop)
   --before T    requests that started before T: 12h, 7d, or RFC 3339
   --dry-run     print what would go, delete nothing
 
 ` + filterHelp + `
 Examples:
-  px stop acme && px prune -i acme --before 7d && px start acme
-  px prune -i acme --host '.*\.cdn\.acme\.com' --dry-run
-  px prune -i acme --status '404' --before 1d
+  px stop && px prune -t acme --before 7d && px start
+  px prune -t acme --host '.*\.cdn\.acme\.com' --dry-run
+  px prune -t acme --status '404' --before 1d
 `
 
 func setupPrune(fset *flag.FlagSet) func([]string) error {
@@ -52,30 +52,30 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 			w.conds = append(w.conds, "start_ms < ?")
 			w.args = append(w.args, t.UnixMilli())
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
 		// The daemon's lock: holding it keeps px serve from starting meanwhile.
-		lf, err := os.OpenFile(filepath.Join(in.dir, "lock"), os.O_RDWR|os.O_CREATE, 0600)
+		lf, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
 			return err
 		}
 		defer lf.Close()
 		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-			return usage("instance %s is running: px stop %s, prune, then px start %s", in.name, in.name, in.name)
+			return usage("px is running: px stop, prune, then px start (px stop stops every target)")
 		}
 		// The file names the last daemon's pid, which px stop would signal.
 		if err := lf.Truncate(0); err != nil {
 			return err
 		}
-		db, err := openWrite(in.dir)
+		db, err := openWrite(tg.dir)
 		if err != nil {
 			return err
 		}
 		defer db.Close()
 		var ids []int64
-		if err := scan(db, in.dir, f, w, true, 0, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
+		if err := scan(db, tg.dir, f, w, true, 0, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
 			return err
 		}
 		tx, err := db.Begin()
@@ -128,7 +128,7 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		used := next()
 		var unused []string
 		var freed int64
-		err = filepath.WalkDir(filepath.Join(in.dir, "bodies"), func(p string, d fs.DirEntry, err error) error {
+		err = filepath.WalkDir(filepath.Join(tg.dir, "bodies"), func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
 			}

@@ -102,7 +102,7 @@ func TestMirror(t *testing.T) {
 	get(site+"/a", "document", site+"/")
 	get(site+"/fetched", "", site+"/")
 
-	dir := filepath.Join(p.home, "instances", "t", "static")
+	dir := filepath.Join(p.home, "targets", "t", "static")
 	host := "127.0.0.1_" + strings.TrimPrefix(site, "https://127.0.0.1:")
 	xhost := "localhost_" + strings.TrimPrefix(crossURL, "https://localhost:")
 	want := []string{"README.md", host + "/index.html", host + "/index.inline-1.js", host + "/index.inline-2.js",
@@ -161,7 +161,7 @@ func TestMirror(t *testing.T) {
 		}
 	}
 	readme := read("README.md")
-	if n := strings.Count(strings.TrimSpace(readme), "\n") + 1; n > 10 || !strings.Contains(readme, "instance t\n") || !strings.Contains(readme, "px -i t static info") {
+	if n := strings.Count(strings.TrimSpace(readme), "\n") + 1; n > 10 || !strings.Contains(readme, "target t\n") || !strings.Contains(readme, "px -t t static info") {
 		t.Errorf("README.md (%d lines):\n%s", n, readme)
 	}
 
@@ -214,7 +214,7 @@ func TestMirror(t *testing.T) {
 		t.Errorf("bang.js: %d bytes, want the original", len(b))
 	}
 	get(site+"/a/b.js", "script", site+"/") // still answering
-	db, err := openRead(filepath.Join(p.home, "instances", "t"))
+	db, err := openRead(filepath.Join(p.home, "targets", "t"))
 	if err != nil {
 		t.Fatal(err)
 	}

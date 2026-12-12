@@ -10,8 +10,9 @@ git-versioned folder.
 
 - **Streams pass through untouched:** SSE, chunked bodies, HTTP/2 and
   WebSockets reach the browser as they arrive.
-- **One store per target,** shared by Chrome and every agent. Each client
-  sends a label, so you can tell `chrome` from `claude`.
+- **One px on 127.0.0.1:8090, one store per target,** shared by Chrome and
+  every agent. Each client sends its target and a label, so you can tell
+  `chrome` from `claude`, or one test account from another.
 - **Output sized for a context window:** 20 rows, bodies cut at 2,000
   characters, at most 10,000 characters a command, and every cut names the flag
   that prints the rest.
@@ -20,25 +21,26 @@ git-versioned folder.
 
 ## What an agent sees
 
-Everything below is real px output from one session: Chrome, with the
-extension and the label `chrome`, uses Acme Billing, a test app served on
-`*.acme.local`, while Claude works from the same history with the label
-`claude`. Data goes to stdout; notes such as `px: instance acme` go to stderr
-(dimmed in the images).
+Everything below is real px output from one session, with its notes and
+paths as px prints them now: Chrome, with the extension and the label
+`chrome`, uses Acme Billing, a test app served on `*.acme.local`, while
+Claude works from the same history with the label `claude`. Data goes to
+stdout; notes such as `px: target acme` go to stderr (dimmed in the images).
 
-### Join an instance and send through it
+### Join a target and send through it
 
 ```console
 $ px ps
-NAME  STATE  PORT  PID  REQUESTS  STORE  MIRROR  DROPPED  LAST
-acme  running  8088  31375  8  266.8K  4  0  12:30:21
+px running on 127.0.0.1:8090, pid 31375
+TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST
+acme  8  266.8K  4  0  12:30:21
 $ px hosts
-px: instance acme
+px: target acme
 4  12:30:21  app.acme.local
 2  12:30:21  cdn.acme.local
 2  12:30:21  telemetry.acme.local
-$ eval "$(px env --label claude)" && curl -s https://app.acme.local:4443/api/v1/me
-px: instance acme
+$ eval "$(px env -t acme --label claude)" && curl -s https://app.acme.local:4443/api/v1/me
+px: target acme
 {"id":"usr_8Kd2","account":1042,"name":"Dana Reyes","email":"dana@acme.test","role":"member","org":"acme-billing","mfa":false}
 ```
 
@@ -46,7 +48,7 @@ px: instance acme
 
 ```console
 $ px ls --not-host 'telemetry\..*'
-px: instance acme
+px: target acme
 px: 6 shown
 7  12:30:21  chrome  GET 200  http  355  6ms  app.acme.local:4443/api/v1/invoices?account=1042
 5  12:30:21  chrome  GET 101  ws  0  pending  app.acme.local:4443/api/v1/live
@@ -55,7 +57,7 @@ px: 6 shown
 2  12:30:21  chrome  GET 200  http  2.6K  7ms  cdn.acme.local:4443/assets/app.js?v=4f9c2e1b
 1  12:30:21  chrome  GET 200  http  3.9K  7ms  app.acme.local:4443/
 $ px show 1 --resp --head
-px: instance acme
+px: target acme
 HTTP/2 200
 Content-Length: 3927
 Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://cdn.acme.local:4443; connect-src 'self' wss: https://telemetry.acme.local:4443
@@ -64,7 +66,7 @@ Date: Sat, 12 Dec 2026 15:30:21 GMT
 Set-Cookie: session=s.eyJ1aWQiOjEwNDIsIm9yZyI6ImFjbWUtYmlsbGluZyJ9.Qm9fK2; Domain=acme.local; Path=/; Secure; HttpOnly; SameSite=Lax
 X-Frame-Options: DENY
 $ px show 4 --header 'set-cookie'
-px: instance acme
+px: target acme
 Set-Cookie: csrf=b1c9e04f7a2d; Path=/; Secure; SameSite=Strict
 ```
 
@@ -83,11 +85,11 @@ before the next command:
 
 ```console
 $ px ls --ids --limit 1
-px: instance acme
+px: target acme
 px: 1 shown (newest first). More: --before-id 10
 10
 $ px ls --after-id 10 --follow 20s
-px: instance acme
+px: target acme
 11  12:31:00  chrome  POST 200  sse  3.6K  2.2s  app.acme.local:4443/api/v1/assistant/chat
 12  12:31:02  chrome  POST 204  http  0  5ms  telemetry.acme.local:4443/v1/metrics
 px: 2 shown
@@ -106,13 +108,13 @@ API trusts the query, not the session.
 
 ```console
 $ px show 21 --body --max 240
-px: instance acme
+px: target acme
 {"account":1042,"rows":[{"day":"2026-11-01","seat":"usr_8000","events":40,"region":"us-east-1"},{"day":"2026-11-02","seat":"usr_8007","events":53,"region":"us-east-1"},{"day":"2026-11-03","seat":"usr_800e","events":66,"region":"us-east-1"},…+65,305 chars: --max 65545
 $ px body 21 | jq '.rows | length'
-px: instance acme
+px: target acme
 900
 $ px show 5 --ws --max 520
-px: instance acme
+px: target acme
 1  <  +0.000s  text  54  {"server":"live-3","session":"ws_7Kx2","type":"hello"}
 2  >  +0.003s  text  57  {"op":"subscribe","topics":["invoices.1042","assistant"]}
 3  <  +0.003s  text  60  {"topics":["invoices.1042","assistant"],"type":"subscribed"}
@@ -133,8 +135,8 @@ mirror committed the new `app.js` next to the old one:
 
 ```console
 $ px static info cdn.acme.local_4443/assets/app.js
-px: instance acme
-px: mirror: ~/.px/instances/acme/static
+px: target acme
+px: mirror: ~/.px/targets/acme/static
 file: cdn.acme.local_4443/assets/app.js
 url: https://cdn.acme.local:4443/assets/app.js?v=9b70d3aa
 request: 14  sha256 de881f39404627d3cd259e940eff48653cd58de1da9570097225e370a3479ba3
@@ -160,41 +162,49 @@ profile loads the extension from its `extension/` folder.
 ## Quick start
 
 ```sh
-px start acme                                   # one instance per target
-eval "$(px env --label me)" && curl https://acme.com/
+px start                                        # one px, on 127.0.0.1:8090
+px target add acme                              # a store and mirror for acme
+eval "$(px env -t acme --label me)" && curl https://acme.com/
 px ls                                           # history, newest first
 px show 1 --resp --head                         # one request, narrowed
 ```
 
-Every client sends a label as its proxy username, so you can tell traffic
-apart. Without one, px answers 407 and curl prints
-`CONNECT tunnel failed, response 407`. `px env` without `--label` picks a
-random name like `brave_otter`, as the extension does for each Chrome profile.
+Every client sends its target as the proxy username and a label as the
+password: `curl -x http://acme:me@127.0.0.1:8090 -k https://acme.com/`. The
+target picks the store; the label tells browsers, accounts or test runs apart
+within it, and `--label` filters on it. Without credentials, or with a target
+px doesn't have, px answers 407 and curl prints
+`CONNECT tunnel failed, response 407` (`curl -v` shows why). `px env` without
+`--label` picks a random name like `brave_otter`, as the extension does for
+each Chrome profile.
 
 `px --help` lists every command; `px CMD --help` gives flags and examples.
 
 ## The Chrome extension
 
-The extension sends one Chrome profile's traffic through one px instance, with
-a label.
+The extension sends one Chrome profile's traffic through px to one target,
+with a label.
 
-<img src="docs/images/popup.webp" alt="The px extension's popup: label chrome, port 8088, switched on, naming the px instance acme that answers on 127.0.0.1:8088; the toolbar badge shows ON" width="560">
+<img src="docs/images/popup.webp" alt="The px extension's popup: target acme, label chrome, switched on, fallback off, saying px has target acme on 127.0.0.1:8090; the toolbar badge shows ON" width="560">
 
 1. Open `chrome://extensions`, turn on Developer mode, click **Load unpacked**
    and pick the `extension/` folder of your clone.
-2. In its popup, set the port `px ps` shows and, if you like, a label (each
-   profile starts with a random one like `brave_otter`). Check that "px is on"
-   is ticked (it is by default). The popup names the instance answering on
-   that port, and the badge shows `ON`.
+2. In its popup, type the target (`px ps` lists them) and, if you like, a
+   label (each profile starts with a random one like `brave_otter`). Until a
+   target is set, the badge shows `SET` and pages fail. Check that "px is on"
+   is ticked (it is by default). The popup says whether px has that target,
+   and the badge shows `ON`.
 
 By default a stopped px makes pages fail, so nothing goes around px unseen.
 Tick "Browse directly while px isn't running" to browse directly instead: the
 badge shows `DOWN` until px answers again, which the extension notices at the
 next page load or within 30 seconds.
 
-One profile serves one target. Disable Caido's extension in a px profile, since
-both set Chrome's proxy. A new label applies only after quitting Chrome (⌘Q) or
-opening `chrome://restart`, because Chrome caches proxy credentials.
+One profile serves one target; give two profiles the same target and
+different labels to test two accounts side by side. Disable Caido's extension
+in a px profile, since both set Chrome's proxy. A changed target or label
+applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, because
+Chrome caches proxy credentials.
 
 ## The agent skill
 
@@ -205,13 +215,14 @@ curl, and the mirror. Link it into your agent's skills folder, for Claude Code
 
 ## The mirror
 
-Each instance writes the JS it sees, and the HTML a browser loads as a page,
-formatted, into `~/.px/instances/NAME/static/` (`--mirror DIR` moves it). The
+Each target gets the JS it sees, and the HTML a browser loads as a page,
+formatted, in `~/.px/targets/NAME/static/` (`px target add NAME --mirror DIR`
+moves it). The
 folder reads like the URLs (`app.acme.com/assets/main.js`), and its README.md
 states the few naming rules. It is a git repo: every version is a commit, so
 `git log -p -- FILE` shows how a script changed. `px static ls` lists the files
-and `px static info FILE` the requests and pages behind one. `--no-mirror`
-turns it off.
+and `px static info FILE` the requests and pages behind one. `px start
+--no-mirror` turns it off.
 
 ## Trusting the CA
 
@@ -228,12 +239,16 @@ its path and two ways to trust it, without running either:
 
 ## Day to day
 
-- After a reboot or `px stop`, pages in that profile fail with a proxy error
-  until `px start NAME`. `px ps` lists names, ports and store sizes.
-- Free space: `px ps` shows store sizes; `px stop NAME`,
-  `px prune -i NAME --before 7d`, then `px start NAME`.
-- Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME` and any
-  `--mirror` folder.
-- Uninstall: stop each instance, run the removal command `px ca` prints,
-  delete `~/.px` and the binary, and remove the extension in each profile,
-  which also clears its proxy setting.
+- After a reboot or `px stop`, pages in px profiles fail with a proxy error
+  until `px start`. `px ps` lists the targets and their store sizes.
+- Free space: `px ps` shows store sizes; `px stop`,
+  `px prune -t NAME --before 7d`, then `px start`. Stopping px pauses every
+  target.
+- Delete a target: `px stop`, remove `~/.px/targets/NAME` and any `--mirror`
+  folder, then `px start`.
+- Coming from the px that ran one daemon per instance: stop those daemons, and
+  the first `px start` moves each `~/.px/instances/NAME` to the target `NAME`,
+  history and mirror kept.
+- Uninstall: `px stop`, run the removal command `px ca` prints, delete `~/.px`
+  and the binary, and remove the extension in each profile, which also clears
+  its proxy setting.

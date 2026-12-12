@@ -22,7 +22,7 @@ import (
 
 // relay passes a WebSocket's bytes both ways untouched after the 101, while
 // parsing frames for the record.
-func (p *proxy) relay(w http.ResponseWriter, r *http.Request, resp *http.Response, rec *row, start time.Time, end func(string)) {
+func (p *proxy) relay(w http.ResponseWriter, r *http.Request, tg *target, resp *http.Response, rec *row, start time.Time, end func(string)) {
 	up, ok := resp.Body.(io.ReadWriteCloser)
 	conn, brw, err := http.NewResponseController(w).Hijack()
 	if !ok || err != nil {
@@ -41,7 +41,7 @@ func (p *proxy) relay(w http.ResponseWriter, r *http.Request, resp *http.Respons
 		end("")
 		return
 	}
-	wr := &wsRec{p: p, id: rec.id, start: start}
+	wr := &wsRec{tg: tg, id: rec.id, start: start}
 	ext := strings.ToLower(resp.Header.Get("Sec-WebSocket-Extensions"))
 	out, in := &wsDir{rec: wr, dir: 0}, &wsDir{rec: wr, dir: 1}
 	if strings.Contains(ext, "permessage-deflate") {
@@ -65,7 +65,7 @@ func (p *proxy) relay(w http.ResponseWriter, r *http.Request, resp *http.Respons
 }
 
 type wsRec struct {
-	p     *proxy
+	tg    *target
 	id    int64
 	start time.Time
 	mu    sync.Mutex
@@ -73,7 +73,7 @@ type wsRec struct {
 }
 
 func (wr *wsRec) spill() *spill {
-	return &spill{tmp: filepath.Join(wr.p.dir, "tmp"), h: sha256.New()}
+	return &spill{tmp: filepath.Join(wr.tg.dir, "tmp"), h: sha256.New()}
 }
 
 // save records one message (or control frame): small payloads inline,
@@ -86,10 +86,10 @@ func (wr *wsRec) save(dir int, op byte, s *spill) {
 	t := time.Since(wr.start).Milliseconds()
 	inline, hash := s.mem, ""
 	if s.n > 4096 {
-		inline, hash = nil, s.store(wr.p.dir)
+		inline, hash = nil, s.store(wr.tg.dir)
 	}
 	id, l := wr.id, s.n
-	wr.p.w.add(func(tx *sql.Tx) error {
+	wr.tg.w.add(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO ws_frames(id,n,dir,t_ms,opcode,len,payload,hash) VALUES(?,?,?,?,?,?,?,?)`, id, n, dir, t, op, l, inline, hash)
 		return err
 	}, nil)

@@ -90,12 +90,12 @@ func TestWorstCaseOutput(t *testing.T) {
 	}
 	ids["/ws"] = p.lastID()
 	p.stop()
-	fillStore(t, filepath.Join(p.home, "instances", "t"))
+	fillStore(t, filepath.Join(p.home, "targets", "t"))
 	p.serve()
 
 	run := func(args ...string) (string, string) {
 		t.Helper()
-		out, errs, code := p.px(append([]string{"-i", "t"}, args...)...)
+		out, errs, code := p.px(append([]string{"-t", "t"}, args...)...)
 		if code != 0 {
 			t.Fatalf("px %v: exit %d: %s", args, code, errs)
 		}
@@ -182,11 +182,11 @@ func TestWorstCaseOutput(t *testing.T) {
 	for _, args := range cmds {
 		check(args)
 	}
-	p.stop() // prune works only on a stopped instance
+	p.stop() // prune works only while px is stopped
 	check([]string{"prune", "--before", "1s", "--dry-run"})
 }
 
-// fillStore adds 10k hosts and 10k mirrored files to a stopped instance's store.
+// fillStore adds 10k hosts and 10k mirrored files to a target's store while px is stopped.
 func fillStore(t *testing.T, dir string) {
 	db, err := openWrite(dir)
 	if err != nil {

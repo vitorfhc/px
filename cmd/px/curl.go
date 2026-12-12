@@ -18,8 +18,8 @@ Host (kept when it differs from the URL's), Content-Length, Connection,
 Accept-Encoding and Proxy-*, plus
 --compressed, --path-as-is -g and the recorded HTTP version. Short text
 bodies go inline; others are saved to exports/ID.body and named by path.
-By default it goes through this instance with your label (PX_LABEL, else
-curl) and -k.
+By default it goes through px to this target with your label (PX_LABEL,
+else curl) and -k.
 
 Flags:
   --direct        no proxy, for a portable PoC
@@ -29,7 +29,7 @@ Flags:
                   server sets carry over to the next replay. Then print the
                   curl -K command that repeats ID. With -d, add
                   -H 'Content-Type: ...' or curl sends form-urlencoded.
-  -i NAME         instance
+  -t NAME         target
 
 Examples:
   px curl 42 > /tmp/r.sh && sh /tmp/r.sh
@@ -53,11 +53,11 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
@@ -71,7 +71,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		if !labelRE.MatchString(label) {
 			label = "curl"
 		}
-		proxy := fmt.Sprintf("http://%s:px@127.0.0.1:%d", label, in.cfg.Port)
+		proxy := fmt.Sprintf("http://%s:%s@127.0.0.1:%d", tg.name, label, loadDaemon().Port)
 		version := "--http1.1"
 		if r.proto == "h2" {
 			version = "--http2"
@@ -90,7 +90,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		}
 		data := ""
 		if r.reqHash != "" {
-			rc, _, err := openSide(db, in.dir, r, 0)
+			rc, _, err := openSide(db, tg.dir, r, 0)
 			if err != nil {
 				return err
 			}
@@ -103,7 +103,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 			if head = head[:n]; n <= 8000 && inlineText(head) {
 				data = sq(string(head))
 			} else if n > 0 {
-				p := filepath.Join(in.dir, "exports", strconv.FormatInt(id, 10)+".body")
+				p := filepath.Join(tg.dir, "exports", strconv.FormatInt(id, 10)+".body")
 				if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 					return err
 				}

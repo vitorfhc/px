@@ -325,7 +325,7 @@ Flags:
   --before-id N    older than N;  --after-id N  newer than N, oldest first
   --follow DUR     print rows as they finish, for up to DUR (or --limit rows)
   --json           one JSON object per line;  --ids  ids only
-  -i NAME          instance
+  -t NAME          target
 
 Examples:
   px ls --host '.*\.acme\.com' --not-path 'metrics|\.png$'
@@ -354,25 +354,25 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
 		defer db.Close()
 		p := &lsPrinter{json: *asJSON, ids: *ids, now: time.Now()}
 		if *follow > 0 {
-			return followRows(db, in.dir, f, w, *after, *limit, *follow, p)
+			return followRows(db, tg.dir, f, w, *after, *limit, *follow, p)
 		}
 		bound, asc := *before, false
 		if *after > 0 {
 			bound, asc = *after, true
 		}
 		n, last := 0, int64(0)
-		err = scan(db, in.dir, f, w, asc, bound, *limit, func(r *row) bool {
+		err = scan(db, tg.dir, f, w, asc, bound, *limit, func(r *row) bool {
 			p.print(r)
 			n++
 			last = r.id
@@ -524,7 +524,7 @@ count first.
 ` + filterHelp + `
 Flags:
   --limit N   rows (default 20)
-  -i NAME     instance
+  -t NAME     target
 
 Examples:
   px hosts
@@ -548,11 +548,11 @@ func setupHosts(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		in, err := resolve()
+		tg, err := resolve()
 		if err != nil {
 			return err
 		}
-		db, err := openRead(in.dir)
+		db, err := openRead(tg.dir)
 		if err != nil {
 			return err
 		}
@@ -580,7 +580,7 @@ func setupHosts(fs *flag.FlagSet) func([]string) error {
 			rows.Close()
 		} else {
 			idx := map[string]int{}
-			err := scan(db, in.dir, f, w, false, 0, 0, func(r *row) bool {
+			err := scan(db, tg.dir, f, w, false, 0, 0, func(r *row) bool {
 				i, ok := idx[r.host]
 				if !ok {
 					i = len(list)

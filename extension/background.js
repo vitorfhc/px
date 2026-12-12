@@ -1,9 +1,15 @@
-// On sends every request through px at 127.0.0.1:PORT; off clears the setting.
-// With fallback ticked, the profile browses directly while px doesn't answer.
+// On sends every request through px at 127.0.0.1:8090 with this profile's
+// target and label; off clears the setting. With fallback ticked, the
+// profile browses directly while px doesn't answer.
 importScripts("names.js");
-const defaults = { on: true, port: 8090, fallback: false };
-const settings = async () =>
-  ({ ...defaults, ...(await chrome.storage.local.get(["on", "port", "fallback"])), label: await savedLabel() });
+// testPort has no field: gate 4 runs px on another port. The old popup's
+// per-profile "port" is dropped, as px listens on 8090 only.
+const defaults = { on: true, testPort: 8090, fallback: false, target: "" };
+const settings = async () => {
+  const s = { ...defaults, ...(await chrome.storage.local.get(["on", "testPort", "fallback", "target"])) };
+  return { ...s, port: s.testPort, label: await savedLabel() };
+};
+chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove("port"));
 
 // px answers GET / on its own port with {"px": version, ...}.
 async function answers(port) {
@@ -28,8 +34,12 @@ async function applyNow() {
     // Not {mode: "system"}: that would override another proxy extension.
     await chrome.proxy.settings.clear({ scope: "regular" });
   }
-  await chrome.action.setBadgeText({ text: !s.on ? "" : direct ? "DOWN" : "ON" });
-  await chrome.action.setTitle({ title: direct ? `px: nothing answers on 127.0.0.1:${s.port}, so this profile browses directly` : "px" });
+  const badge = !s.on ? "" : direct ? "DOWN" : !s.target ? "SET" : "ON";
+  await chrome.action.setBadgeText({ text: badge });
+  await chrome.action.setTitle({
+    title: badge === "DOWN" ? `px: nothing answers on 127.0.0.1:${s.port}, so this profile browses directly`
+      : badge === "SET" ? "px: type a target in the popup; until then pages fail" : "px",
+  });
   if (s.on && s.fallback) (await chrome.alarms.get("check")) ?? chrome.alarms.create("check", { periodInMinutes: 0.5 });
   else await chrome.alarms.clear("check");
 }
@@ -51,16 +61,17 @@ chrome.webRequest.onErrorOccurred.addListener(async (d) => {
 }, { urls: ["<all_urls>"] });
 chrome.webRequest.onBeforeRequest.addListener(() => { direct && apply(); }, { urls: ["<all_urls>"], types: ["main_frame"] });
 
-// The label is the proxy username. Each request id is answered once, then
-// cancelled, so a rejected label can't loop.
+// The target is the proxy username and the label the password. With no
+// target the request is cancelled. Each request id is answered once, then
+// cancelled, so a rejected target or label can't loop.
 const answered = new Set();
 chrome.webRequest.onAuthRequired.addListener(
   (d, callback) => {
     settings().then((s) => {
       if (!d.isProxy || d.challenger.host !== "127.0.0.1" || d.challenger.port !== s.port) return callback({});
-      if (answered.has(d.requestId)) return callback({ cancel: true });
+      if (!s.target || answered.has(d.requestId)) return callback({ cancel: true });
       answered.add(d.requestId);
-      callback({ authCredentials: { username: s.label, password: "px" } });
+      callback({ authCredentials: { username: s.target, password: s.label } });
     });
   },
   { urls: ["<all_urls>"] },
