@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/url"
@@ -32,11 +33,10 @@ const (
 )
 
 type mirrorJob struct {
-	id              int64
-	url, host, path string
-	port            int
-	hash, cenc      string
-	js              bool
+	id         int64
+	url, file  string // file: the mirror path, "" when unsafe
+	hash, cenc string
+	js         bool
 }
 
 type change struct {
@@ -53,7 +53,8 @@ type mirror struct {
 	root    *os.Root
 	w       *writer
 	exe     string
-	jobs    chan mirrorJob
+	jobs    []chan mirrorJob // one queue per worker; a file always goes to the same one
+	wg      sync.WaitGroup
 	changes chan change
 	stopc   chan struct{}
 	done    chan struct{}
@@ -84,7 +85,7 @@ func startMirror(in *instance, w *writer, db *sql.DB) (*mirror, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &mirror{dir: dir, inst: in.dir, w: w, exe: exe, jobs: make(chan mirrorJob, 10000), changes: make(chan change, 1000),
+	m := &mirror{dir: dir, inst: in.dir, w: w, exe: exe, changes: make(chan change, 1000),
 		stopc: make(chan struct{}), done: make(chan struct{}), cur: map[string]string{}, seen: map[string]bool{}}
 	m.repo, err = git.PlainOpen(dir)
 	if errors.Is(err, git.ErrRepositoryNotExists) {
@@ -113,16 +114,22 @@ func startMirror(in *instance, w *writer, db *sql.DB) (*mirror, error) {
 		m.cur[p] = h
 	}
 	rows.Close()
-	for i := 0; i < max(1, runtime.NumCPU()/4); i++ {
-		go m.worker()
+	n := max(1, runtime.NumCPU()/4)
+	for range n {
+		jobs := make(chan mirrorJob, 10000/n)
+		m.jobs = append(m.jobs, jobs)
+		m.wg.Add(1)
+		go m.worker(jobs)
 	}
 	go m.committer()
 	return m, nil
 }
 
-// stop commits what has changed; queued jobs are dropped.
+// stop commits what has changed, jobs in progress included; queued jobs are dropped.
 func (m *mirror) stop() {
 	close(m.stopc)
+	m.wg.Wait()
+	close(m.changes)
 	<-m.done
 }
 
@@ -138,19 +145,23 @@ func (p *proxy) mirrorJob(r *row, dest string) {
 	if !js && !page {
 		return
 	}
+	file, _ := mirrorPath(r.host, r.port, r.path, js)
+	h := fnv.New32a()
+	h.Write([]byte(file))
 	select {
-	case p.m.jobs <- mirrorJob{id: r.id, url: r.url(), host: r.host, port: r.port, path: r.path, hash: r.respHash, cenc: r.cenc, js: js}:
+	case p.m.jobs[h.Sum32()%uint32(len(p.m.jobs))] <- mirrorJob{id: r.id, url: r.url(), file: file, hash: r.respHash, cenc: r.cenc, js: js}:
 	default:
 		p.w.count("mirror_dropped")
 	}
 }
 
-func (m *mirror) worker() {
+func (m *mirror) worker(jobs chan mirrorJob) {
+	defer m.wg.Done()
 	for {
 		select {
 		case <-m.stopc:
 			return
-		case j := <-m.jobs:
+		case j := <-jobs:
 			m.process(j)
 		}
 	}
@@ -162,7 +173,7 @@ func (m *mirror) skip(why string, j mirrorJob) {
 }
 
 func (m *mirror) process(j mirrorJob) {
-	path, ok := mirrorPath(j.host, j.port, j.path, j.js)
+	path, ok := j.file, j.file != ""
 	m.mu.Lock()
 	key := j.url + "\x00" + j.hash
 	dup := m.seen[key] || ok && m.cur[path] == j.hash
@@ -365,7 +376,11 @@ func (m *mirror) committer() {
 	}
 	for {
 		select {
-		case c := <-m.changes:
+		case c, ok := <-m.changes:
+			if !ok {
+				flush()
+				return
+			}
 			now := time.Now()
 			if first.IsZero() {
 				first = now
@@ -379,18 +394,6 @@ func (m *mirror) committer() {
 			timer.Reset(time.Until(due))
 		case <-timer.C:
 			flush()
-		case <-m.stopc:
-		drain:
-			for {
-				select {
-				case c := <-m.changes:
-					pending[c.path] = c
-				default:
-					break drain
-				}
-			}
-			flush()
-			return
 		}
 	}
 }

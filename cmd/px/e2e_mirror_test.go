@@ -43,6 +43,8 @@ func TestMirror(t *testing.T) {
 		"/.git/config.js":    {"application/javascript", `evil()`},
 		"/x/.GIT/hooks.js":   {"application/javascript", `evil()`},
 		"/bang.js":           {"application/javascript", bang},
+		"/v.js?n=1":          {"application/javascript", strings.Repeat("x=1;", 1<<20)},
+		"/v.js?n=2":          {"application/javascript", "x=2;"},
 	}
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f, ok := files[r.RequestURI]
@@ -220,5 +222,17 @@ func TestMirror(t *testing.T) {
 	})
 	if _, err := os.Stat(filepath.Join(dir, ".git", "config.js")); err == nil {
 		t.Error(".git/config.js written")
+	}
+
+	// Two versions of one file: the later request wins, though the earlier
+	// one takes longer to format.
+	get(site+"/v.js?n=1", "script", "")
+	get(site+"/v.js?n=2", "script", "")
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(p.pxOK("static", "ls", "--path", `v\.js`), "1 versions") {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if b := read(host + "/v.js"); b != "x = 2;\n" {
+		t.Errorf("v.js holds an older version (%d bytes)", len(b))
 	}
 }
