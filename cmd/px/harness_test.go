@@ -1,4 +1,4 @@
-//go:build e2e || load
+//go:build e2e || load || chrome
 
 package main
 
@@ -229,6 +229,39 @@ func (p *pxi) rows() []map[string]any {
 		rows = append(rows, m)
 	}
 	return rows
+}
+
+// lanIP is this Mac's LAN address: clients skip the proxy for loopback
+// (NO_PROXY), and Chrome sends loopback direct, so tests need another one.
+func lanIP(t testing.TB) string {
+	ifs, _ := net.Interfaces()
+	for _, i := range ifs {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || i.Flags&net.FlagPointToPoint != 0 || i.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLinkLocalUnicast() {
+				return n.IP.String()
+			}
+		}
+	}
+	t.Skip("no LAN address")
+	return ""
+}
+
+func lanServer(t testing.TB, h http.Handler) *httptest.Server {
+	ln, err := net.Listen("tcp", lanIP(t)+":0")
+	if err != nil {
+		t.Skip(err)
+	}
+	s := httptest.NewUnstartedServer(h)
+	s.Listener.Close()
+	s.Listener = ln
+	s.EnableHTTP2 = true
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s
 }
 
 func tlsServer(t testing.TB, h http.Handler, h2 bool) *httptest.Server {

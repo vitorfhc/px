@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { font: 13px system-ui, sans-serif; width: 270px; margin: 10px; }
+  label { display: block; margin-top: 8px; }
+  input[type=text], input[type=number] { width: 100%; box-sizing: border-box; }
+  .bad { outline: 2px solid #c22; }
+  small { color: #666; display: block; }
+  #status { margin-top: 10px; }
+</style>
+<label>Label <input id="label" type="text" spellcheck="false"></label>
+<small id="label-note">A new label applies after quitting Chrome (⌘Q) or opening chrome://restart, which restarts every profile.</small>
+<label>Port <input id="port" type="number" min="1" max="65535"></label>
+<label><input id="on" type="checkbox"> Send this profile through px</label>
+<div id="status"></div>
+<script src="popup.js"></script>

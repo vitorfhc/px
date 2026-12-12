@@ -6,8 +6,8 @@ it, records everything per target, and answers history queries in output short
 enough for an agent's context. It also mirrors the JS and HTML it sees into a
 git-versioned folder.
 
-> Status: the proxy, history, `curl` replay, WebSockets, the mirror and
-> `prune` work. The Chrome extension and the agent skill are in progress.
+> Status: the proxy, history, `curl` replay, WebSockets, the mirror, `prune`
+> and the Chrome extension work. The agent skill is in progress.
 
 ## Install
 
@@ -34,6 +34,21 @@ apart. Without one, px answers 407 and curl prints
 
 `px --help` lists every command; `px CMD --help` gives flags and examples.
 
+## The Chrome extension
+
+The extension sends one Chrome profile's traffic through one px instance, with
+a label.
+
+1. Open `chrome://extensions`, turn on Developer mode, click **Load unpacked**
+   and pick the `extension/` folder of your clone.
+2. In its popup, set the port `px ps` shows and a label (default `chrome`),
+   then switch it on. The popup names the instance answering on that port, and
+   the badge shows `ON`.
+
+One profile serves one target. Disable Caido's extension in a px profile, since
+both set Chrome's proxy. A new label applies only after quitting Chrome (⌘Q) or
+opening `chrome://restart`, because Chrome caches proxy credentials.
+
 ## The mirror
 
 Each instance writes the JS it sees, and the HTML a browser loads as a page,
@@ -53,8 +68,9 @@ its path and two ways to trust it, without running either:
   prints. It asks for your password and makes every app on this Mac trust px.
   `px ca` also prints the command that removes it again.
 - **For a dedicated Chrome only**, with the SPKI hash it prints:
-  `open -na 'Google Chrome' --args --user-data-dir=DIR --ignore-certificate-errors-spki-list=HASH`.
-  The flag works only together with `--user-data-dir`.
+  `open -na 'Google Chrome' --args --user-data-dir=DIR --ignore-certificate-errors-spki-list=HASH`,
+  then Load unpacked inside it. The flag works only together with
+  `--user-data-dir`.
 
 ## Day to day
 
@@ -65,4 +81,5 @@ its path and two ways to trust it, without running either:
 - Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME` and any
   `--mirror` folder.
 - Uninstall: stop each instance, run the removal command `px ca` prints,
-  then delete `~/.px` and the binary.
+  delete `~/.px` and the binary, and remove the extension in each profile,
+  which also clears its proxy setting.
