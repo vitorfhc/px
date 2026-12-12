@@ -90,11 +90,12 @@ func TestCurlReplay(t *testing.T) {
 		return a.Method == b.Method && a.URI == b.URI && a.Body == b.Body && string(ah) == string(bh) && a.Proto == b.Proto
 	}
 	cases := []struct {
-		name, method, body string
+		name, method, body, host string
 	}{
-		{"json", "PUT", `{"a":"it's"}`},
-		{"multipart", "POST", "--x\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--x--\r\n"},
-		{"get", "GET", ""},
+		{"json", "PUT", `{"a":"it's"}`, ""},
+		{"multipart", "POST", "--x\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--x--\r\n", ""},
+		{"get", "GET", "", ""},
+		{"vhost", "GET", "", "vhost.test"}, // replays to the server dialed, with the same Host
 	}
 	for _, c := range cases {
 		var body io.Reader
@@ -106,6 +107,9 @@ func TestCurlReplay(t *testing.T) {
 		req.Header.Set("Cookie", "a=1; b=2")
 		if c.body != "" {
 			req.Header.Set("Content-Type", "application/x-test")
+		}
+		if c.host != "" {
+			req.Host = c.host
 		}
 		resp, err := p.client("a", true).Do(req)
 		if err != nil {
@@ -121,8 +125,13 @@ func TestCurlReplay(t *testing.T) {
 		if out, err := p.sh(strings.TrimSpace(cmdline) + " -s -o /dev/null"); err != nil {
 			t.Fatalf("%s: %v %s\n%s", c.name, err, out, cmdline)
 		}
-		if rep := <-got; !same(orig, rep) {
-			t.Errorf("%s: replay differs\norig %+v\nrep  %+v\n%s", c.name, orig, rep, cmdline)
+		select {
+		case rep := <-got:
+			if !same(orig, rep) || rep.Host != orig.Host {
+				t.Errorf("%s: replay differs\norig %+v\nrep  %+v\n%s", c.name, orig, rep, cmdline)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the replay never reached the server\n%s", c.name, cmdline)
 		}
 		direct := p.pxOK("curl", id, "--direct")
 		if strings.Contains(direct, " -x ") {

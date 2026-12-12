@@ -489,7 +489,6 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	if host == "" {
 		host = t.host
 	}
-	hname, _ := splitHostPort(host, t.port)
 	hdr := r.Header.Clone()
 	for k := range hdr {
 		if strings.HasPrefix(k, "Proxy-") {
@@ -500,7 +499,8 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	if r.ProtoMajor == 2 {
 		proto = "h2"
 	}
-	rec := row{start: start.UnixMilli(), label: t.label, proto: proto, scheme: t.scheme, host: strings.ToLower(hname),
+	// The row names the server px dials; a different Host header stays in the headers.
+	rec := row{start: start.UnixMilli(), label: t.label, proto: proto, scheme: t.scheme, host: strings.ToLower(t.host),
 		port: t.port, method: r.Method, path: path, query: query}
 	id := p.w.begin(&rec, headerText(host, hdr))
 	p.track(id, start)

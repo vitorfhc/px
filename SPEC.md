@@ -152,7 +152,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 - **`requests`** stays narrow. Headers live in a side table: with 3 KB of headers in the row, a full regex scan of 1M rows took 1,051 ms, and 211 ms without them. Columns:
   - id, and `seq` (stamped by the writer when the row reaches a final state)
   - start and end times (ms), label, protocol (`h1` or `h2`, the same on both sides)
-  - scheme, host, port, method, path, query
+  - scheme, host, port, method, path, query; host and port are the server px dials (the CONNECT or absolute-form target), and a different `Host` header stays in the headers
   - request body hash and length; status; response body hash and length
   - content type, content encoding, kind (`http`, `sse` or `ws`), state, error
   - time to first byte, duration
@@ -209,7 +209,7 @@ Instance names match `[A-Za-z0-9._-]+`.
 | `px static info FILE\|URL [--limit N]` | One file (see Mirror) |
 
 **`px curl`**
-- Every header is inline except `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and `Proxy-*`.
+- Every header is inline except `Host` (kept when it differs from the URL's host), `Content-Length`, `Connection`, `Accept-Encoding` and `Proxy-*`.
 - Adds `--compressed`, `--path-as-is -g`, and the recorded HTTP version.
 - The body goes inline only if it is text of at most 2,000 characters whose only control characters are `\n` and `\t`. Otherwise it is saved to `exports/<id>.body` and referenced by absolute path, because an agent retyping a multipart body loses the CRs.
 - By default the command goes through this instance with the caller's label (`PX_LABEL`, else `curl`) and `-k`.

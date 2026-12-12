@@ -14,7 +14,8 @@ import (
 const curlHelp = `px curl ID [--direct] [--config FILE]
 
 Prints a curl command that repeats request ID: every header inline except
-Host, Content-Length, Connection, Accept-Encoding and Proxy-*, plus
+Host (kept when it differs from the URL's), Content-Length, Connection,
+Accept-Encoding and Proxy-*, plus
 --compressed, --path-as-is -g and the recorded HTTP version. Short text
 bodies go inline; others are saved to exports/ID.body and named by path.
 By default it goes through this instance with your label (PX_LABEL, else
@@ -81,7 +82,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		for _, l := range strings.Split(getHeaders(db, id, 0), "\n") {
 			k, v, ok := strings.Cut(l, ": ")
 			lk := strings.ToLower(k)
-			if !ok || lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding" || strings.HasPrefix(lk, "proxy-") {
+			if !ok || lk == "host" && v == r.authority() || lk == "content-length" || lk == "connection" || lk == "accept-encoding" || strings.HasPrefix(lk, "proxy-") {
 				continue
 			}
 			hdrs = append(hdrs, hdr{k, v})
