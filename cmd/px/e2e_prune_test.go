@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -55,6 +56,25 @@ func TestPrune(t *testing.T) {
 	if out := p.pxOK("prune", "-i", "t", "--before", "1h"); !strings.Contains(out, "deleted 0 requests") {
 		t.Fatalf("prune --before 1h: %s", out)
 	}
+	// While prune holds the lock, nothing reads the last daemon's pid as running.
+	lock := filepath.Join(p.home, "instances", "t", "lock")
+	if b, _ := os.ReadFile(lock); len(b) != 0 {
+		t.Fatalf("lock after prune: %q", b)
+	}
+	lf, err := os.OpenFile(lock, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, code := p.px("stop", "t"); code != 0 || !strings.Contains(errs, "is not running") {
+		t.Errorf("stop during prune: exit %d %s", code, errs)
+	}
+	if _, errs, code := p.px("start", "t"); code != 2 || !strings.Contains(errs, "px prune is working on instance t") {
+		t.Errorf("start during prune: exit %d %s", code, errs)
+	}
+	lf.Close()
 	p.serve()
 	if ls := p.pxOK("ls"); strings.Contains(ls, "/old") || !strings.Contains(ls, "/keep") {
 		t.Fatalf("ls after prune:\n%s", ls)

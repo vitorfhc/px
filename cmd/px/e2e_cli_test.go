@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -181,6 +182,21 @@ func TestStartStopPs(t *testing.T) {
 	if ps := p.pxOK("ps"); !strings.Contains(ps, "acme  stopped") {
 		t.Errorf("ps after stop:\n%s", ps)
 	}
+	// Two agents starting it at once both join the one daemon.
+	var wg sync.WaitGroup
+	outs, codes := make([]string, 2), make([]int, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			outs[i], _, codes[i] = p.px("start", "acme")
+		}()
+	}
+	wg.Wait()
+	if codes[0] != 0 || codes[1] != 0 || strings.Split(outs[0], "\n")[0] != strings.Split(outs[1], "\n")[0] {
+		t.Errorf("concurrent starts: exit %v\n%s\n%s", codes, outs[0], outs[1])
+	}
+	p.pxOK("stop", "acme")
 	// A saved port in use: exit 2 with the fix.
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {

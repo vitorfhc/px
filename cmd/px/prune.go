@@ -65,6 +65,10 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 			return usage("instance %s is running: px stop %s, prune, then px start %s", in.name, in.name, in.name)
 		}
+		// The file names the last daemon's pid, which px stop would signal.
+		if err := lf.Truncate(0); err != nil {
+			return err
+		}
 		db, err := openWrite(in.dir)
 		if err != nil {
 			return err

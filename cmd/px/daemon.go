@@ -81,7 +81,8 @@ func (in *instance) mirrorDir() string {
 	return filepath.Join(in.dir, "static")
 }
 
-// pid returns the daemon's pid when one holds the instance's lock.
+// pid returns the daemon's pid when one holds the instance's lock. px prune
+// holds it with the file emptied, which reads as not running.
 func (in *instance) pid() (int, bool) {
 	f, err := os.Open(filepath.Join(in.dir, "lock"))
 	if err != nil {
@@ -95,7 +96,7 @@ func (in *instance) pid() (int, bool) {
 	b := make([]byte, 32)
 	n, _ := f.Read(b)
 	pid, _ := strconv.Atoi(strings.TrimSpace(string(b[:n])))
-	return pid, true
+	return pid, pid > 0
 }
 
 func listInstances() []*instance {
@@ -246,8 +247,10 @@ func serve(name string, port int, portSet, noMirror bool, mirrorDir string) erro
 	}
 	defer lf.Close() // also keeps the lock's file from being collected
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		pid, _ := in.pid()
-		return usage("instance %s is already running (pid %d)", name, pid)
+		if pid, ok := in.pid(); ok {
+			return usage("instance %s is already running (pid %d)", name, pid)
+		}
+		return usage("px prune is working on instance %s: start it when that ends", name)
 	}
 	lf.Truncate(0)
 	lf.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
@@ -376,14 +379,18 @@ func setupStart(fs *flag.FlagSet) func([]string) error {
 		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 			select {
 			case <-exited:
-				return usage("%s", lastLine(logPath))
+				// Another px start's serve may hold the lock: wait for that one.
+				if _, ok := in.pid(); !ok {
+					return usage("%s", lastLine(logPath))
+				}
+				exited = nil
 			default:
 			}
 			now, err := loadInstance(name)
 			if err != nil {
 				continue
 			}
-			if pid, ok := now.pid(); ok && pid == cmd.Process.Pid && answers(name, now.cfg.Port) {
+			if pid, ok := now.pid(); ok && answers(name, now.cfg.Port) {
 				printStarted(now, pid, *noMirror)
 				return nil
 			}
