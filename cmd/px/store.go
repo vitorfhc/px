@@ -176,8 +176,17 @@ func newWriter(db *sql.DB) (*writer, error) {
 		return nil, err
 	}
 	w.nextID++
+	analyze(db)
 	go w.loop()
 	return w, nil
+}
+
+// analyze refreshes the planner's statistics, sampling about 1,000 rows per
+// index so it stays cheap on a big store. A host regex needs them to read
+// SELECT DISTINCT host from the index in a millisecond.
+func analyze(db *sql.DB) {
+	db.Exec("PRAGMA analysis_limit=1000")
+	db.Exec("ANALYZE")
 }
 
 // add queues one write; after runs once it is committed.
@@ -255,7 +264,7 @@ func (w *writer) loop() {
 			w.db.Exec("PRAGMA busy_timeout=0")
 			w.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 			w.db.Exec("PRAGMA busy_timeout=5000")
-			w.db.Exec("PRAGMA analysis_limit=1000; PRAGMA optimize")
+			analyze(w.db)
 		case c := <-w.flushc:
 			w.commit()
 			close(c)
