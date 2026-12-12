@@ -1,0 +1,618 @@
+package main
+
+import (
+	"bufio"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+// filters are the history filters every query command shares; all must match.
+type filters struct {
+	host, notHost, method, status, label string
+	path, notPath, ct, req, resp         string
+	since, until                         string
+	sse, ws, pending                     bool
+
+	reqRE, respRE *regexp.Regexp
+}
+
+func addFilters(fs *flag.FlagSet, f *filters) {
+	fs.StringVar(&f.host, "host", "", "")
+	fs.StringVar(&f.notHost, "not-host", "", "")
+	fs.StringVar(&f.method, "method", "", "")
+	fs.StringVar(&f.status, "status", "", "")
+	fs.StringVar(&f.label, "label", "", "")
+	fs.StringVar(&f.path, "path", "", "")
+	fs.StringVar(&f.notPath, "not-path", "", "")
+	fs.StringVar(&f.ct, "ct", "", "")
+	fs.StringVar(&f.req, "req", "", "")
+	fs.StringVar(&f.resp, "resp", "", "")
+	fs.StringVar(&f.since, "since", "", "")
+	fs.StringVar(&f.until, "until", "", "")
+	fs.BoolVar(&f.sse, "sse", false, "")
+	fs.BoolVar(&f.ws, "ws", false, "")
+	fs.BoolVar(&f.pending, "pending", false, "")
+}
+
+const filterHelp = `Filters (RE2, single-quoted; all must match):
+  --host RE, --not-host RE, --method RE   whole value, case-insensitive
+  --status RE, --label RE                 whole value (--status '5..')
+  --path RE, --not-path RE                search the path, or path?query
+  --ct RE                                 search the response Content-Type
+  --since T, --until T                    10m, 2h, 7d, or RFC 3339
+  --req RE, --resp RE                     search decoded headers and body
+                                          (not WebSocket frames)
+  --sse, --ws, --pending                  SSE responses, WebSockets, in flight
+`
+
+func (f *filters) any() bool {
+	return f.host+f.notHost+f.method+f.status+f.label+f.path+f.notPath+f.ct+f.req+f.resp+f.since+f.until != "" || f.sse || f.ws || f.pending
+}
+
+var fnCount atomic.Int64
+
+// regexFunc registers a SQLite function with the compiled pattern captured.
+func regexFunc(re *regexp.Regexp) string {
+	name := fmt.Sprintf("px_re%d", fnCount.Add(1))
+	sqlite.MustRegisterDeterministicScalarFunction(name, -1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		for _, a := range args {
+			var s string
+			switch v := a.(type) {
+			case string:
+				s = v
+			case []byte:
+				s = string(v)
+			case int64:
+				s = strconv.FormatInt(v, 10)
+			}
+			if re.MatchString(s) {
+				return int64(1), nil
+			}
+		}
+		return int64(0), nil
+	})
+	return name
+}
+
+func compile(flag, pattern, wrap string) (*regexp.Regexp, error) {
+	re, err := regexp.Compile(fmt.Sprintf(wrap, pattern))
+	if err != nil {
+		return nil, usage("--%s %q: %v (single-quote it; ? . + ( [ | need a backslash)", flag, pattern, err)
+	}
+	return re, nil
+}
+
+// where builds the SQL condition. It must run before the store is opened,
+// since SQLite functions apply to connections opened after they register.
+// hosts is filled in later by resolveHosts.
+type where struct {
+	conds             []string
+	args              []any
+	hostRE, notHostRE *regexp.Regexp
+}
+
+func (f *filters) build() (*where, error) {
+	w := &where{}
+	add := func(flag, pattern, wrap, expr string) error {
+		if pattern == "" {
+			return nil
+		}
+		re, err := compile(flag, pattern, wrap)
+		if err != nil {
+			return err
+		}
+		w.conds = append(w.conds, fmt.Sprintf(expr, regexFunc(re)))
+		return nil
+	}
+	var err error
+	if f.host != "" {
+		if w.hostRE, err = compile("host", f.host, `(?i)^(?:%s)$`); err != nil {
+			return nil, err
+		}
+	}
+	if f.notHost != "" {
+		if w.notHostRE, err = compile("not-host", f.notHost, `(?i)^(?:%s)$`); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range []error{
+		add("method", f.method, `(?i)^(?:%s)$`, "%s(method)"),
+		add("status", f.status, `^(?:%s)$`, "%s(status)"),
+		add("label", f.label, `^(?:%s)$`, "%s(label)"),
+		add("path", f.path, `%s`, "%s(path, path||'?'||query)"),
+		add("not-path", f.notPath, `%s`, "NOT %s(path, path||'?'||query)"),
+		add("ct", f.ct, `(?i)%s`, "%s(ctype)"),
+	} {
+		if e != nil {
+			return nil, e
+		}
+	}
+	for _, t := range []struct{ v, op string }{{f.since, ">="}, {f.until, "<="}} {
+		if t.v == "" {
+			continue
+		}
+		tm, err := parseTime(t.v)
+		if err != nil {
+			return nil, err
+		}
+		w.conds = append(w.conds, "start_ms "+t.op+" ?")
+		w.args = append(w.args, tm.UnixMilli())
+	}
+	if f.sse {
+		w.conds = append(w.conds, "kind='sse'")
+	}
+	if f.ws {
+		w.conds = append(w.conds, "kind='ws'")
+	}
+	if f.pending {
+		w.conds = append(w.conds, "state='pending'")
+	}
+	if f.req != "" {
+		if f.reqRE, err = compile("req", f.req, "%s"); err != nil {
+			return nil, err
+		}
+	}
+	if f.resp != "" {
+		if f.respRE, err = compile("resp", f.resp, "%s"); err != nil {
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
+// resolveHosts runs a host regex over SELECT DISTINCT host, then lets the
+// host index do the rest.
+func (w *where) resolveHosts(db *sql.DB) error {
+	for _, h := range []struct {
+		re  *regexp.Regexp
+		not string
+	}{{w.hostRE, ""}, {w.notHostRE, "NOT "}} {
+		if h.re == nil {
+			continue
+		}
+		rows, err := db.Query("SELECT DISTINCT host FROM requests")
+		if err != nil {
+			return err
+		}
+		var match []any
+		for rows.Next() {
+			var s string
+			rows.Scan(&s)
+			if h.re.MatchString(s) {
+				match = append(match, s)
+			}
+		}
+		rows.Close()
+		if len(match) == 0 {
+			if h.not == "" {
+				w.conds = append(w.conds, "0")
+			}
+			continue
+		}
+		w.conds = append(w.conds, "host "+h.not+"IN (?"+strings.Repeat(",?", len(match)-1)+")")
+		w.args = append(w.args, match...)
+	}
+	w.hostRE, w.notHostRE = nil, nil
+	return nil
+}
+
+func (w *where) sql() string {
+	if len(w.conds) == 0 {
+		return "1"
+	}
+	return strings.Join(w.conds, " AND ")
+}
+
+// scan walks matching rows by id, newest first (or oldest first with asc),
+// calling fn until it returns false. Body filters are checked in Go, a page
+// at a time, so no read transaction stays open while bodies are decoded.
+func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, limit int, fn func(*row) bool) error {
+	if err := w.resolveHosts(db); err != nil {
+		return err
+	}
+	order, cmp := "DESC", "<"
+	if asc {
+		order, cmp = "ASC", ">"
+	}
+	page := 500
+	bodies := f.reqRE != nil || f.respRE != nil
+	if !bodies && limit > 0 && limit < page {
+		page = limit
+	}
+	cache := map[string]bool{}
+	for {
+		q := "SELECT " + rowCols + " FROM requests WHERE " + w.sql()
+		args := append([]any{}, w.args...)
+		if bound > 0 {
+			q += " AND id " + cmp + " ?"
+			args = append(args, bound)
+		}
+		q += " ORDER BY id " + order + " LIMIT " + strconv.Itoa(page)
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			return err
+		}
+		var batch []*row
+		for rows.Next() {
+			r, err := scanRow(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, r := range batch {
+			bound = r.id
+			if bodies && !(bodyMatch(db, dir, r, 0, f.reqRE, cache) && bodyMatch(db, dir, r, 1, f.respRE, cache)) {
+				continue
+			}
+			if !fn(r) {
+				return nil
+			}
+		}
+		if len(batch) < page {
+			return nil
+		}
+	}
+}
+
+// bodyMatch checks a side's headers, then its decoded body, decoding each
+// body hash once per query.
+func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cache map[string]bool) bool {
+	if re == nil {
+		return true
+	}
+	if re.MatchString(getHeaders(db, r.id, side)) {
+		return true
+	}
+	hash, cenc := r.respHash, r.cenc
+	if side == 0 {
+		hash, cenc = r.reqHash, headerValue(getHeaders(db, r.id, 0), "Content-Encoding")
+	}
+	if hash == "" {
+		return false
+	}
+	key := hash + "\x00" + cenc
+	if m, ok := cache[key]; ok {
+		return m
+	}
+	m := false
+	if rc, err := openBody(dir, hash); err == nil {
+		dec, _, _ := decode(rc, cenc)
+		m = re.MatchReader(bufio.NewReader(dec))
+		rc.Close()
+	}
+	cache[key] = m
+	return m
+}
+
+// headerValue returns the first value of name in serialized headers.
+func headerValue(raw, name string) string {
+	for _, l := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(l, ": ")
+		if ok && strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+const lsHelp = `px ls [filters] [--limit N] [--before-id N] [--after-id N] [--follow DUR] [--json] [--ids]
+
+History, newest first; with --after-id, oldest first. One line per request:
+  id  time  label  method status  kind  size  duration (or state)  url
+
+` + filterHelp + `
+Flags:
+  --limit N        rows (default 20)
+  --before-id N    older than N;  --after-id N  newer than N, oldest first
+  --follow DUR     print rows as they finish, for up to DUR (or --limit rows)
+  --json           one JSON object per line;  --ids  ids only
+  -i NAME          instance
+
+Examples:
+  px ls --host '.*\.acme\.com' --not-path 'metrics|\.png$'
+  px ls --method 'POST' --status '5..' --since 10m
+  id=$(px ls --ids --limit 1); (ask for the click); px ls --after-id $id --follow 60s
+`
+
+func setupLs(fs *flag.FlagSet) func([]string) error {
+	f := &filters{}
+	addFilters(fs, f)
+	limit := fs.Int("limit", 20, "")
+	before := fs.Int64("before-id", 0, "")
+	after := fs.Int64("after-id", 0, "")
+	follow := fs.Duration("follow", 0, "")
+	asJSON := fs.Bool("json", false, "")
+	ids := fs.Bool("ids", false, "")
+	return func(args []string) error {
+		if len(args) > 0 {
+			return usage("px ls takes no arguments: px ls --help")
+		}
+		if isSet(fs, "limit") {
+			stdout.budget = 0
+		}
+		stdout.hint = "--limit " + strconv.Itoa(*limit)
+		w, err := f.build()
+		if err != nil {
+			return err
+		}
+		in, err := resolve()
+		if err != nil {
+			return err
+		}
+		db, err := openRead(in.dir)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		p := &lsPrinter{json: *asJSON, ids: *ids, now: time.Now()}
+		if *follow > 0 {
+			return followRows(db, in.dir, f, w, *after, *limit, *follow, p)
+		}
+		bound, asc := *before, false
+		if *after > 0 {
+			bound, asc = *after, true
+		}
+		n, last := 0, int64(0)
+		err = scan(db, in.dir, f, w, asc, bound, *limit, func(r *row) bool {
+			p.print(r)
+			n++
+			last = r.id
+			return n < *limit
+		})
+		if err != nil {
+			return err
+		}
+		p.done()
+		switch {
+		case n == 0:
+			noMatches()
+		case n == *limit && asc:
+			note("%d shown (oldest first). More: --after-id %d", n, last)
+		case n == *limit:
+			note("%d shown (newest first). More: --before-id %d", n, last)
+		default:
+			note("%d shown", n)
+		}
+		return nil
+	}
+}
+
+func noMatches() {
+	note("0 matches. --host, --method, --status and --label match the whole value (--host '.*\\.acme\\.com'); ? . + ( [ | need a backslash")
+}
+
+type lsPrinter struct {
+	json, ids bool
+	now       time.Time
+	cut       bool
+}
+
+func (p *lsPrinter) print(r *row) {
+	if p.ids {
+		stdout.printf("%d\n", r.id)
+		return
+	}
+	u := r.url()
+	if r.scheme == "https" {
+		u = strings.TrimPrefix(u, "https://")
+	}
+	if p.json {
+		b, _ := json.Marshal(map[string]any{"id": r.id, "time": time.UnixMilli(r.start).Format(time.RFC3339), "label": r.label,
+			"method": r.method, "status": r.status, "kind": r.kind, "size": r.respLen, "dur_ms": r.dur, "state": r.state, "url": r.url()})
+		stdout.printf("%s\n", b)
+		return
+	}
+	status := "-"
+	if r.status != 0 {
+		status = strconv.Itoa(r.status)
+	}
+	dur := r.state
+	if r.state == "done" {
+		dur = (time.Duration(r.dur) * time.Millisecond).Round(100 * time.Millisecond).String()
+		if r.dur < 100 {
+			dur = strconv.FormatInt(r.dur, 10) + "ms"
+		}
+	}
+	line, c := cutLine(fmt.Sprintf("%d  %s  %s  %s %s  %s  %s  %s  %s", r.id, clock(r.start, p.now), r.label, r.method, status, r.kind, size(r.respLen), dur, u), 160)
+	p.cut = p.cut || c
+	stdout.printf("%s\n", line)
+}
+
+func (p *lsPrinter) done() {
+	if p.cut {
+		note("lines ending in … were cut at 160 chars: px show ID --req --head prints the full URL")
+	}
+}
+
+// clock prints a time as HH:MM:SS today, or with the date before today.
+func clock(ms int64, now time.Time) string {
+	t := time.UnixMilli(ms)
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("15:04:05")
+	}
+	return t.Format("01-02 15:04")
+}
+
+// followRows prints matching rows as they reach a final state, polling seq.
+func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit int, dur time.Duration, p *lsPrinter) error {
+	if err := w.resolveHosts(db); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(dur)
+	var seq int64
+	if err := db.QueryRow("SELECT COALESCE(MAX(seq),0) FROM requests").Scan(&seq); err != nil {
+		return err
+	}
+	n := 0
+	emit := func(q string, args ...any) error {
+		rows, err := db.Query("SELECT "+rowCols+" FROM requests WHERE "+w.sql()+" AND "+q, append(append([]any{}, w.args...), args...)...)
+		if err != nil {
+			return err
+		}
+		var batch []*row
+		for rows.Next() {
+			r, err := scanRow(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, r)
+		}
+		rows.Close()
+		cache := map[string]bool{}
+		for _, r := range batch {
+			if r.seq > seq {
+				seq = r.seq
+			}
+			if n >= limit || !bodyMatch(db, dir, r, 0, f.reqRE, cache) || !bodyMatch(db, dir, r, 1, f.respRE, cache) {
+				continue
+			}
+			p.print(r)
+			n++
+		}
+		stdout.flush()
+		return nil
+	}
+	start := seq
+	if after > 0 {
+		if err := emit("id > ? AND seq > 0 AND seq <= ? ORDER BY id", after, start); err != nil {
+			return err
+		}
+		seq = start
+	}
+	for n < limit && time.Now().Before(deadline) {
+		if err := emit("seq > ? AND id > ? ORDER BY seq", seq, after); err != nil {
+			return err
+		}
+		if n < limit {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	p.done()
+	if n == 0 {
+		note("0 matches in %s", dur)
+	} else {
+		note("%d shown", n)
+	}
+	return nil
+}
+
+const hostsHelp = `px hosts [filters] [--limit N]
+
+Distinct hosts with their request count and the last time seen, highest
+count first.
+
+` + filterHelp + `
+Flags:
+  --limit N   rows (default 20)
+  -i NAME     instance
+
+Examples:
+  px hosts
+  px hosts --not-host '.*(google|gstatic|doubleclick).*' --limit 50
+  px hosts --since 1h --label 'agentA'
+`
+
+func setupHosts(fs *flag.FlagSet) func([]string) error {
+	f := &filters{}
+	addFilters(fs, f)
+	limit := fs.Int("limit", 20, "")
+	return func(args []string) error {
+		if len(args) > 0 {
+			return usage("px hosts takes no arguments: px hosts --help")
+		}
+		if isSet(fs, "limit") {
+			stdout.budget = 0
+		}
+		stdout.hint = "--limit " + strconv.Itoa(*limit)
+		w, err := f.build()
+		if err != nil {
+			return err
+		}
+		in, err := resolve()
+		if err != nil {
+			return err
+		}
+		db, err := openRead(in.dir)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		type hostRow struct {
+			host string
+			n    int
+			last int64
+		}
+		var list []hostRow
+		if f.reqRE == nil && f.respRE == nil {
+			if err := w.resolveHosts(db); err != nil {
+				return err
+			}
+			rows, err := db.Query("SELECT host, COUNT(*) c, MAX(start_ms) FROM requests WHERE "+w.sql()+
+				" GROUP BY host ORDER BY c DESC, host LIMIT ?", append(w.args, *limit)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var h hostRow
+				rows.Scan(&h.host, &h.n, &h.last)
+				list = append(list, h)
+			}
+			rows.Close()
+		} else {
+			idx := map[string]int{}
+			err := scan(db, in.dir, f, w, false, 0, 0, func(r *row) bool {
+				i, ok := idx[r.host]
+				if !ok {
+					i = len(list)
+					idx[r.host] = i
+					list = append(list, hostRow{host: r.host, last: r.start})
+				}
+				list[i].n++
+				return true
+			})
+			if err != nil {
+				return err
+			}
+			sort.Slice(list, func(i, j int) bool {
+				return list[i].n > list[j].n || list[i].n == list[j].n && list[i].host < list[j].host
+			})
+			if len(list) > *limit {
+				list = list[:*limit]
+			}
+		}
+		now := time.Now()
+		cutAny := false
+		for _, h := range list {
+			line, c := cutLine(fmt.Sprintf("%d  %s  %s", h.n, clock(h.last, now), h.host), 160)
+			cutAny = cutAny || c
+			stdout.printf("%s\n", line)
+		}
+		if cutAny {
+			note("lines ending in … were cut at 160 chars")
+		}
+		if len(list) == 0 {
+			noMatches()
+		} else if len(list) == *limit {
+			note("%d shown. More: --limit %d", len(list), *limit*5)
+		}
+		return nil
+	}
+}

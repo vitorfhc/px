@@ -1,0 +1,55 @@
+# px
+
+px is a small HTTP(S) proxy and CLI for AI agents doing security testing. It
+forwards traffic without breaking streams (SSE, HTTP/2, WebSockets) or changing
+it, records everything per target, and answers history queries in output short
+enough for an agent's context. It also mirrors the JS and HTML it sees into a
+git-versioned folder.
+
+> Status: the proxy, history, `curl` replay and WebSockets work. The mirror,
+> `prune`, the Chrome extension and the agent skill are in progress.
+
+## Install
+
+```sh
+git clone https://github.com/vitorfhc/px && cd px
+go install ./cmd/px          # needs Go 1.27; puts px in $(go env GOPATH)/bin
+```
+
+Keep the clone: each Chrome profile loads the extension from its `extension/`
+folder.
+
+## Quick start
+
+```sh
+px start acme                                   # one instance per target
+eval "$(px env --label me)" && curl https://acme.com/
+px ls                                           # history, newest first
+px show 1 --resp --head                         # one request, narrowed
+```
+
+Every client sends a label as its proxy username, so you can tell traffic
+apart. Without one, px answers 407 and curl prints
+`CONNECT tunnel failed, response 407`.
+
+`px --help` lists every command; `px CMD --help` gives flags and examples.
+
+## Trusting the CA
+
+px signs certificates with its own CA, created on first use. `px ca` prints
+its path and two ways to trust it, without running either:
+
+- **In the keychain**, with the `security add-trusted-cert …` command it
+  prints. It asks for your password and makes every app on this Mac trust px.
+  `px ca` also prints the command that removes it again.
+- **For a dedicated Chrome only**, with the SPKI hash it prints:
+  `open -na 'Google Chrome' --args --user-data-dir=DIR --ignore-certificate-errors-spki-list=HASH`.
+  The flag works only together with `--user-data-dir`.
+
+## Day to day
+
+- After a reboot or `px stop`, pages in that profile fail with a proxy error
+  until `px start NAME`. `px ps` lists names, ports and store sizes.
+- Delete a target: `px stop NAME`, then remove `~/.px/instances/NAME`.
+- Uninstall: stop each instance, run the removal command `px ca` prints,
+  then delete `~/.px` and the binary.

@@ -1,0 +1,473 @@
+package main
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	_ "modernc.org/sqlite"
+)
+
+// headers.k is id*2 for the request and id*2+1 for the response, so the
+// table needs no second index.
+const schema = `
+CREATE TABLE IF NOT EXISTS requests(
+  id INTEGER PRIMARY KEY,
+  seq INTEGER NOT NULL DEFAULT 0,
+  start_ms INTEGER NOT NULL DEFAULT 0,
+  end_ms INTEGER NOT NULL DEFAULT 0,
+  label TEXT NOT NULL DEFAULT '',
+  proto TEXT NOT NULL DEFAULT '',
+  scheme TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  port INTEGER NOT NULL DEFAULT 0,
+  method TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  query TEXT NOT NULL DEFAULT '',
+  req_hash TEXT NOT NULL DEFAULT '',
+  req_len INTEGER NOT NULL DEFAULT 0,
+  status INTEGER NOT NULL DEFAULT 0,
+  resp_hash TEXT NOT NULL DEFAULT '',
+  resp_len INTEGER NOT NULL DEFAULT 0,
+  ctype TEXT NOT NULL DEFAULT '',
+  cenc TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'http',
+  state TEXT NOT NULL DEFAULT 'pending',
+  error TEXT NOT NULL DEFAULT '',
+  ttfb_ms INTEGER NOT NULL DEFAULT 0,
+  dur_ms INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS requests_host ON requests(host);
+CREATE INDEX IF NOT EXISTS requests_start ON requests(start_ms);
+CREATE INDEX IF NOT EXISTS requests_seq ON requests(seq);
+CREATE TABLE IF NOT EXISTS headers(k INTEGER PRIMARY KEY, raw TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ws_frames(
+  id INTEGER NOT NULL, n INTEGER NOT NULL, dir INTEGER NOT NULL, t_ms INTEGER NOT NULL,
+  opcode INTEGER NOT NULL, len INTEGER NOT NULL, payload BLOB, hash TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(id, n));
+CREATE TABLE IF NOT EXISTS sse_times(id INTEGER PRIMARY KEY, times TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS static_files(path TEXT PRIMARY KEY, url TEXT NOT NULL, req_id INTEGER NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS static_versions(path TEXT NOT NULL, req_id INTEGER NOT NULL, hash TEXT NOT NULL, commit_hash TEXT NOT NULL, t_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS static_versions_path ON static_versions(path);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+`
+
+func dsn(path, query string) string {
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: query}).String()
+}
+
+// openWrite opens the daemon's one write connection, creating the schema.
+func openWrite(dir string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dsn(filepath.Join(dir, "px.db"),
+		"_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(67108864)"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// openRead opens a store read-only, as every CLI command does.
+func openRead(dir string) (*sql.DB, error) {
+	p := filepath.Join(dir, "px.db")
+	if _, err := os.Stat(p); err != nil {
+		return nil, usage("no store in %s yet: px start %s", dir, filepath.Base(dir))
+	}
+	return sql.Open("sqlite", dsn(p, "mode=ro&_pragma=busy_timeout(10000)"))
+}
+
+type row struct {
+	id, seq, start, end      int64
+	label, proto, scheme     string
+	host                     string
+	port                     int
+	method, path, query      string
+	reqHash                  string
+	reqLen                   int64
+	status                   int
+	respHash                 string
+	respLen                  int64
+	ctype, cenc, kind, state string
+	err                      string
+	ttfb, dur                int64
+}
+
+const rowCols = `id,seq,start_ms,end_ms,label,proto,scheme,host,port,method,path,query,req_hash,req_len,status,resp_hash,resp_len,ctype,cenc,kind,state,error,ttfb_ms,dur_ms`
+
+func scanRow(s interface{ Scan(...any) error }) (*row, error) {
+	r := &row{}
+	err := s.Scan(&r.id, &r.seq, &r.start, &r.end, &r.label, &r.proto, &r.scheme, &r.host, &r.port,
+		&r.method, &r.path, &r.query, &r.reqHash, &r.reqLen, &r.status, &r.respHash, &r.respLen,
+		&r.ctype, &r.cenc, &r.kind, &r.state, &r.err, &r.ttfb, &r.dur)
+	return r, err
+}
+
+func getRow(db *sql.DB, id int64) (*row, error) {
+	r, err := scanRow(db.QueryRow("SELECT "+rowCols+" FROM requests WHERE id=?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, usage("no request %d: px ls", id)
+	}
+	return r, err
+}
+
+// url is the request's URL as the client asked for it.
+func (r *row) url() string {
+	u := r.scheme + "://" + r.authority() + r.path
+	if r.query != "" {
+		u += "?" + r.query
+	}
+	return u
+}
+
+func (r *row) authority() string {
+	h := r.host
+	if strings.Contains(h, ":") {
+		h = "[" + h + "]"
+	}
+	if (r.scheme == "https" && r.port != 443) || (r.scheme == "http" && r.port != 80) {
+		h += ":" + strconv.Itoa(r.port)
+	}
+	return h
+}
+
+func getHeaders(db *sql.DB, id int64, side int) string {
+	var s string
+	db.QueryRow("SELECT raw FROM headers WHERE k=?", id*2+int64(side)).Scan(&s)
+	return s
+}
+
+// die stops the daemon when the store can't be written: forwarding traffic it
+// can't record would break the promise to store everything.
+func die(err error) {
+	log.Printf("store write failed, exiting: %v", err)
+	os.Exit(1)
+}
+
+// writer is the one goroutine that writes the store, batching every 100 ms.
+type writer struct {
+	db     *sql.DB
+	mu     sync.Mutex
+	ops    []func(*sql.Tx) error
+	afters []func()
+	nextID int64
+	seq    int64
+	closed bool
+	flushc chan chan struct{}
+}
+
+func newWriter(db *sql.DB) (*writer, error) {
+	w := &writer{db: db, flushc: make(chan chan struct{})}
+	if err := db.QueryRow("SELECT COALESCE(MAX(id),0), COALESCE(MAX(seq),0) FROM requests").Scan(&w.nextID, &w.seq); err != nil {
+		return nil, err
+	}
+	w.nextID++
+	go w.loop()
+	return w, nil
+}
+
+// add queues one write; after runs once it is committed.
+func (w *writer) add(op func(*sql.Tx) error, after func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.ops = append(w.ops, op)
+	if after != nil {
+		w.afters = append(w.afters, after)
+	}
+}
+
+// begin allocates the id and queues the pending row under one lock, so rows
+// reach the database in id order.
+func (w *writer) begin(r *row, reqHeaders string) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r.id = w.nextID
+	w.nextID++
+	c := *r
+	w.ops = append(w.ops, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO requests(id,start_ms,label,proto,scheme,host,port,method,path,query) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			c.id, c.start, c.label, c.proto, c.scheme, c.host, c.port, c.method, c.path, c.query)
+		if err == nil {
+			_, err = tx.Exec(`INSERT INTO headers(k,raw) VALUES(?,?)`, c.id*2, reqHeaders)
+		}
+		return err
+	})
+	return r.id
+}
+
+// respond records the response head.
+func (w *writer) respond(id int64, status int, headers string, ttfb int64, ctype, cenc, kind string) {
+	w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE requests SET status=?,ctype=?,cenc=?,kind=?,ttfb_ms=? WHERE id=?`, status, ctype, cenc, kind, ttfb, id)
+		if err == nil {
+			_, err = tx.Exec(`INSERT OR REPLACE INTO headers(k,raw) VALUES(?,?)`, id*2+1, headers)
+		}
+		return err
+	}, nil)
+}
+
+// finish records the final state and stamps seq; after runs once committed.
+func (w *writer) finish(r row, times string, after func()) {
+	w.add(func(tx *sql.Tx) error {
+		w.seq++
+		_, err := tx.Exec(`UPDATE requests SET seq=?,end_ms=?,dur_ms=?,state=?,error=?,req_hash=?,req_len=?,resp_hash=?,resp_len=? WHERE id=?`,
+			w.seq, r.end, r.dur, r.state, r.err, r.reqHash, r.reqLen, r.respHash, r.respLen, r.id)
+		if err == nil && times != "" {
+			_, err = tx.Exec(`INSERT OR REPLACE INTO sse_times(id,times) VALUES(?,?)`, r.id, times)
+		}
+		return err
+	}, after)
+}
+
+func (w *writer) count(key string) {
+	w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO meta(k,v) VALUES(?,1) ON CONFLICT(k) DO UPDATE SET v=v+1`, key)
+		return err
+	}, nil)
+}
+
+func (w *writer) loop() {
+	tick := time.NewTicker(100 * time.Millisecond)
+	ckpt := time.NewTicker(30 * time.Second)
+	for {
+		select {
+		case <-tick.C:
+			w.commit()
+		case <-ckpt.C:
+			// TRUNCATE waits for readers; with no busy wait it just gives up.
+			w.db.Exec("PRAGMA busy_timeout=0")
+			w.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			w.db.Exec("PRAGMA busy_timeout=5000")
+			w.db.Exec("PRAGMA analysis_limit=1000; PRAGMA optimize")
+		case c := <-w.flushc:
+			w.commit()
+			close(c)
+		}
+	}
+}
+
+func (w *writer) commit() {
+	w.mu.Lock()
+	ops, afters := w.ops, w.afters
+	w.ops, w.afters = nil, nil
+	w.mu.Unlock()
+	if len(ops) == 0 {
+		return
+	}
+	tx, err := w.db.Begin()
+	if err != nil {
+		die(err)
+	}
+	for _, op := range ops {
+		if err := op(tx); err != nil {
+			die(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		die(err)
+	}
+	for _, a := range afters {
+		a()
+	}
+}
+
+// close writes what is queued and refuses later writes.
+func (w *writer) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	c := make(chan struct{})
+	w.flushc <- c
+	<-c
+}
+
+// Bodies are stored once per SHA-256, zstd-compressed, as the wire bytes.
+
+func bodyFile(dir, hash string) string {
+	return filepath.Join(dir, "bodies", hash[:2], hash+".zst")
+}
+
+var encoders = sync.Pool{New: func() any {
+	e, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	return e
+}}
+
+// storeBody compresses src into the body store unless the hash is already there.
+func storeBody(dir, src, hash string) error {
+	dst := bodyFile(dir, hash)
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	enc := encoders.Get().(*zstd.Encoder)
+	enc.Reset(tmp)
+	_, err = io.Copy(enc, in)
+	if cerr := enc.Close(); err == nil {
+		err = cerr
+	}
+	encoders.Put(enc)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
+}
+
+type readCloser struct {
+	io.Reader
+	close func() error
+}
+
+func (r readCloser) Close() error { return r.close() }
+
+// openBody returns a stored body's wire bytes.
+func openBody(dir, hash string) (io.ReadCloser, error) {
+	f, err := os.Open(bodyFile(dir, hash))
+	if err != nil {
+		return nil, err
+	}
+	d, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return readCloser{d, func() error { d.Close(); return f.Close() }}, nil
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
+}
+
+// sink writes one streaming body to tmp/<id>.part while hashing it. The file
+// is created on the first byte.
+type sink struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	h    hashWriter
+	n    int64
+	done bool
+}
+
+type hashWriter interface {
+	io.Writer
+	Sum([]byte) []byte
+}
+
+func (s *sink) write(b []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || len(b) == 0 {
+		return
+	}
+	if s.f == nil {
+		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			die(err)
+		}
+		s.f, s.h = f, sha256.New()
+	}
+	if _, err := s.f.Write(b); err != nil {
+		die(err)
+	}
+	s.h.Write(b)
+	s.n += int64(len(b))
+}
+
+// store moves the body into the body store and returns its hash and length.
+// The .part file stays until the row that names it is committed.
+func (s *sink) store(dir string) (string, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done = true
+	if s.f == nil {
+		return "", 0
+	}
+	if err := s.f.Close(); err != nil {
+		die(err)
+	}
+	hash := hex.EncodeToString(s.h.Sum(nil))
+	if err := storeBody(dir, s.path, hash); err != nil {
+		die(err)
+	}
+	return hash, s.n
+}
+
+// recoverStore runs before listening: it stores leftover .part files as their
+// rows' bodies, marks pending rows aborted and empties tmp/.
+func recoverStore(db *sql.DB, dir string) error {
+	tmp := filepath.Join(dir, "tmp")
+	entries, _ := os.ReadDir(tmp)
+	for _, e := range entries {
+		name := e.Name()
+		col := "resp"
+		if strings.HasSuffix(name, ".req.part") {
+			col = "req"
+		} else if !strings.HasSuffix(name, ".part") {
+			continue
+		}
+		id, err := strconv.ParseInt(name[:strings.IndexByte(name, '.')], 10, 64)
+		if err != nil {
+			continue
+		}
+		p := filepath.Join(tmp, name)
+		hash, n, err := hashFile(p)
+		if err != nil || n == 0 {
+			continue
+		}
+		if err := storeBody(dir, p, hash); err != nil {
+			return err
+		}
+		if _, err := db.Exec(fmt.Sprintf("UPDATE requests SET %s_hash=?, %s_len=? WHERE id=?", col, col), hash, n, id); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`UPDATE requests SET state='aborted', seq=id+(SELECT COALESCE(MAX(seq),0) FROM requests) WHERE state='pending'`); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	return os.MkdirAll(tmp, 0700)
+}
