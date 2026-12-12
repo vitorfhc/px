@@ -1,0 +1,21 @@
+@font-face{font-family:SFM;src:url('file:///System/Library/Fonts/SFNSMono.ttf');font-weight:100 900}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;-webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+#shot{position:relative;overflow:hidden;color:#e6e9f2}
+.bg{background:radial-gradient(1200px 600px at 0% 0%,#3b2d7a 0%,transparent 60%),radial-gradient(900px 600px at 100% 100%,#0f5e6b 0%,transparent 60%),linear-gradient(135deg,#171a2e,#0d1020)}
+.card{position:absolute;background:#10131b;border:1px solid rgba(255,255,255,.10);border-radius:12px;padding:14px 16px;box-shadow:0 18px 40px rgba(0,0,0,.35)}
+.card h3{margin:0;font-size:15px;font-weight:650;color:#f3f5f9;letter-spacing:.01em}
+.card .sub{margin-top:3px;font-size:12.5px;color:#8a93a8;line-height:1.45}
+.mono{font-family:SFM,Menlo,monospace}
+.chip{display:inline-block;font:600 12px SFM,Menlo,monospace;color:#d9ceff;background:rgba(167,139,250,.16);border:1px solid rgba(167,139,250,.35);border-radius:6px;padding:2px 7px}
+.chip.teal{color:#b5f5ea;background:rgba(94,234,212,.12);border-color:rgba(94,234,212,.35)}
+.kicker{position:absolute;font:700 11px -apple-system,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#8f97c9}
+.px{background:linear-gradient(180deg,#191433,#10131b);border:1px solid rgba(167,139,250,.55);box-shadow:0 0 0 4px rgba(167,139,250,.08),0 24px 60px rgba(0,0,0,.5)}
+.px h3{font-size:22px}
+.row{display:flex;gap:10px;align-items:baseline;margin-top:11px;font-size:13px;line-height:1.45;color:#cdd3df}
+.row b{color:#f3f5f9;font-weight:600}
+.n{flex:none;width:20px;height:20px;border-radius:50%;background:rgba(167,139,250,.18);color:#cbbdff;font:700 11px/20px -apple-system,sans-serif;text-align:center;transform:translateY(-1px)}
+.file{display:flex;gap:10px;align-items:baseline;margin-top:8px;font-size:12.5px;color:#aab2c5;line-height:1.4}
+.file .mono{color:#e6e9f2;font-size:12.5px;flex:none;width:72px}
+svg.wires{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.wl{position:absolute;font:600 11.5px -apple-system,sans-serif;color:#aab2c5;white-space:nowrap;background:rgba(13,16,32,.85);padding:1px 6px;border-radius:4px}

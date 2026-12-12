@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Source of docs/images/flow.webp: the #shot element rendered at 2x in Chrome,
+     resized to 1800 px wide and saved as WebP at quality 92. -->
+<link rel="stylesheet" href="common.css">
+<style>
+  .lane { position: absolute; top: 34px; width: 200px; margin-left: -100px; text-align: center; padding: 11px 10px; }
+  .lane h3 { font-size: 14px; }
+  .lane .sub { font-size: 11.5px; margin-top: 2px; }
+  .msg { position: absolute; transform: translate(-50%, -100%); text-align: center; white-space: nowrap; font-size: 13px; color: #e6e9f2; line-height: 1.35; padding: 2px 8px; border-radius: 5px; background: rgba(14,16,28,.88); }
+  .msg .mono { font-size: 12px; color: #cbbdff; }
+  .msg small { display: block; font-size: 11.5px; color: #8a93a8; }
+  .num { display: inline-block; width: 18px; height: 18px; border-radius: 50%; background: rgba(167,139,250,.2); color: #cbbdff; font: 700 10.5px/18px -apple-system, sans-serif; text-align: center; margin-right: 6px; transform: translateY(-1px); }
+  .band { position: absolute; left: 0; right: 0; border-top: 1px solid rgba(255,255,255,.06); }
+  .band span { position: absolute; left: 22px; top: 8px; font: 700 10.5px -apple-system, sans-serif; letter-spacing: .12em; text-transform: uppercase; color: #6f78a8; }
+  .note { position: absolute; font-size: 11.5px; color: #f5c27a; background: rgba(245,194,122,.08); border: 1px solid rgba(245,194,122,.3); border-radius: 6px; padding: 4px 8px; white-space: nowrap; }
+</style>
+<div id="shot" class="bg" style="width:1400px;height:930px"></div>
+<script>
+const shot = document.getElementById("shot");
+const lanes = [
+  ["chrome", 120, "Chrome profile", "label alice, target acme"],
+  ["px", 420, "px", "127.0.0.1:8090"],
+  ["site", 720, "app.acme.com", "the real site"],
+  ["store", 1010, "~/.px/targets/acme", "px.db · bodies/ · static/"],
+  ["agent", 1290, "Agent", "reads with the px CLI"],
+];
+const X = Object.fromEntries(lanes.map(([id, x]) => [id, x]));
+for (const [id, x, title, sub] of lanes) {
+  const d = document.createElement("div");
+  d.className = "card lane" + (id === "px" ? " px" : "");
+  d.style.left = x + "px";
+  d.innerHTML = `<h3${id === "store" ? ' class="mono" style="font-size:13px"' : ""}>${title}</h3><div class="sub">${sub}</div>`;
+  shot.appendChild(d);
+}
+// [from, to, y, html, {color, both, dash}]
+const msgs = [
+  ["band", 128, "Connect"],
+  ["chrome", "px", 190, `<span class="num">1</span>CONNECT app.acme.com:443<br><span class="mono">Proxy-Authorization: acme:alice</span>`, { color: "purple" }],
+  ["px", "chrome", 236, `<span class="num">2</span>200 Connection established`],
+  ["px", "chrome", 296, `<span class="num">3</span>TLS with a certificate for app.acme.com<br><small>made on the fly, signed by px's CA</small>`, { both: true }],
+  ["band", 330, "Request"],
+  ["chrome", "px", 384, `<span class="num">4</span>POST /api/v1/assistant/chat`, { color: "purple" }],
+  ["px", "store", 430, `<span class="num">5</span>row #11: label alice, request, pending`, { color: "teal" }],
+  ["px", "site", 480, `<span class="num">6</span>the same request, unchanged<br><small>over px's own TLS to the site</small>`, { color: "purple" }],
+  ["band", 514, "Response"],
+  ["site", "px", 568, `<span class="num">7</span>200 text/event-stream, chunk by chunk`],
+  ["px", "chrome", 614, `<span class="num">8</span>each chunk as it arrives`],
+  ["px", "store", 660, `<span class="num">9</span>a copy of each chunk → tmp/11.part`, { color: "teal", dash: true }],
+  ["px", "store", 728, `<span class="num">10</span>done: status, size, timing<br><small>body once by SHA-256 in bodies/; JS and page HTML → static/, a git commit</small>`, { color: "teal" }],
+  ["band", 762, "Read"],
+  ["agent", "store", 818, `<span class="num">11</span><span class="mono" style="color:#e6e9f2">px show 11 --sse-text --sse-path 'choices.delta.content'</span>`, { color: "purple" }],
+  ["store", "agent", 868, `<span class="num">12</span>the assistant's reply: 128 characters, not 3.6K of events`],
+];
+const bottom = 900;
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+svg.setAttribute("class", "wires");
+svg.setAttribute("width", 1400);
+svg.setAttribute("height", 930);
+const colors = { grey: "#8a93a8", purple: "#a78bfa", teal: "#5eead4" };
+svg.innerHTML = `<defs>${Object.entries(colors).map(([k, c]) => `<marker id="a-${k}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="${c}"/></marker>`).join("")}</defs>`;
+for (const [, x] of lanes) svg.innerHTML += `<line x1="${x}" y1="96" x2="${x}" y2="${bottom}" stroke="rgba(255,255,255,.14)" stroke-width="1.5" stroke-dasharray="3 5"/>`;
+shot.appendChild(svg);
+for (const m of msgs) {
+  if (m[0] === "band") {
+    const b = document.createElement("div");
+    b.className = "band";
+    b.style.top = m[1] + "px";
+    b.innerHTML = `<span>${m[2]}</span>`;
+    shot.appendChild(b);
+    continue;
+  }
+  const [from, to, y, html, o = {}] = m;
+  const x1 = X[from], x2 = X[to], dir = Math.sign(x2 - x1);
+  const c = o.color || "grey";
+  svg.innerHTML += `<line x1="${x1 + dir * 4}" y1="${y}" x2="${x2 - dir * 6}" y2="${y}" stroke="${colors[c]}" stroke-width="1.8"${o.dash ? ' stroke-dasharray="5 5"' : ""} marker-end="url(#a-${c})"${o.both ? ` marker-start="url(#a-${c})"` : ""}/>`;
+  const t = document.createElement("div");
+  t.className = "msg";
+  t.style.left = (x1 + x2) / 2 + "px";
+  t.style.top = y - 5 + "px";
+  t.innerHTML = html;
+  shot.appendChild(t);
+}
+const note = document.createElement("div");
+note.className = "note";
+note.style.left = "438px";
+note.style.top = "172px";
+note.innerHTML = "missing or unknown target, bad label: 407 with the fix";
+shot.appendChild(note);
+</script>

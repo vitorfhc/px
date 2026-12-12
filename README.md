@@ -19,26 +19,47 @@ git-versioned folder.
 - **A mirror of the JS and HTML** the browser loaded, formatted, in a git repo
   that keeps every version.
 
+## How it works
+
+![Four clients send target:label credentials to one px on 127.0.0.1:8090: two Chrome profiles as acme:alice and acme:bob, an agent shell as acme:claude, and a test run as globex:ci. px opens its own TLS to each site and records acme's traffic in ~/.px/targets/acme (px.db, bodies, static mirror) and globex's in ~/.px/targets/globex; agents read a target's history with the px CLI](docs/images/arch.webp)
+
+One px listens on `127.0.0.1:8090` for every client. Each client sends a
+target and a label as its proxy credentials. The target picks the folder the
+traffic goes to, `~/.px/targets/NAME`, which holds the SQLite store, the
+bodies and the mirror; the label tags each request with who sent it, so two
+test accounts, or Chrome and an agent, stay apart within one target. Agents
+read that history with the px CLI, in output sized for a context window.
+
+![One request through px: Chrome sends CONNECT with Proxy-Authorization acme:alice; px answers 200, or 407 with the fix; TLS with a certificate px makes for the host; px writes row 11 as pending, forwards the request unchanged over its own TLS, passes each response chunk on as it arrives while copying it to tmp/11.part, and when the exchange ends records status, size and timing, stores the body once by SHA-256 and commits JS and page HTML to the mirror; an agent then reads the reply with px show 11 --sse-text](docs/images/flow.webp)
+
+For HTTPS, px answers the browser with a certificate it makes for the host,
+signed by its own CA, and opens its own TLS to the real site. It writes a
+request's row before forwarding it, passes each response chunk on the moment
+it arrives while copying it to disk, and records the rest when the exchange
+ends: status, size and timing, the body once by SHA-256, and for JS and page
+HTML a formatted copy committed to the mirror. Nothing is changed in transit,
+so SSE, HTTP/2 and WebSockets behave as they do without px.
+
 ## What an agent sees
 
-Everything below is real px output from one session, with its notes and
-paths as px prints them now: Chrome, with the extension and the label
-`chrome`, uses Acme Billing, a test app served on `*.acme.local`, while
-Claude works from the same history with the label `claude`. Data goes to
-stdout; notes such as `px: target acme` go to stderr (dimmed in the images).
+Everything below is real px output from one session: Chrome, with the
+extension, target `acme` and label `chrome`, uses Acme Billing, a test app
+served on `*.acme.local`, while Claude works from the same history with the
+label `claude`. Data goes to stdout; notes such as `px: target acme` go to
+stderr (dimmed in the images).
 
 ### Join a target and send through it
 
 ```console
 $ px ps
-px running on 127.0.0.1:8090, pid 31375
+px running on 127.0.0.1:8090, pid 74724
 TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST
-acme  8  266.8K  4  0  12:30:21
+acme  8  221.1K  4  0  16:49:18
 $ px hosts
 px: target acme
-4  12:30:21  app.acme.local
-2  12:30:21  cdn.acme.local
-2  12:30:21  telemetry.acme.local
+4  16:49:18  app.acme.local
+2  16:49:18  cdn.acme.local
+2  16:49:18  telemetry.acme.local
 $ eval "$(px env -t acme --label claude)" && curl -s https://app.acme.local:4443/api/v1/me
 px: target acme
 {"id":"usr_8Kd2","account":1042,"name":"Dana Reyes","email":"dana@acme.test","role":"member","org":"acme-billing","mfa":false}
@@ -50,19 +71,19 @@ px: target acme
 $ px ls --not-host 'telemetry\..*'
 px: target acme
 px: 6 shown
-7  12:30:21  chrome  GET 200  http  355  6ms  app.acme.local:4443/api/v1/invoices?account=1042
-5  12:30:21  chrome  GET 101  ws  0  pending  app.acme.local:4443/api/v1/live
-4  12:30:21  chrome  GET 200  http  126  5ms  app.acme.local:4443/api/v1/me
-3  12:30:21  chrome  GET 200  http  672  10ms  cdn.acme.local:4443/assets/vendor.8a1d77c2.js
-2  12:30:21  chrome  GET 200  http  2.6K  7ms  cdn.acme.local:4443/assets/app.js?v=4f9c2e1b
-1  12:30:21  chrome  GET 200  http  3.9K  7ms  app.acme.local:4443/
+6  16:49:18  chrome  GET 200  http  355  7ms  app.acme.local:4443/api/v1/invoices?account=1042
+5  16:49:18  chrome  GET 101  ws  0  pending  app.acme.local:4443/api/v1/live
+4  16:49:18  chrome  GET 200  http  126  6ms  app.acme.local:4443/api/v1/me
+3  16:49:18  chrome  GET 200  http  2.6K  7ms  cdn.acme.local:4443/assets/app.js?v=4f9c2e1b
+2  16:49:18  chrome  GET 200  http  672  11ms  cdn.acme.local:4443/assets/vendor.8a1d77c2.js
+1  16:49:18  chrome  GET 200  http  3.9K  8ms  app.acme.local:4443/
 $ px show 1 --resp --head
 px: target acme
 HTTP/2 200
 Content-Length: 3927
 Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://cdn.acme.local:4443; connect-src 'self' wss: https://telemetry.acme.local:4443
 Content-Type: text/html; charset=utf-8
-Date: Sat, 12 Dec 2026 15:30:21 GMT
+Date: Sat, 12 Dec 2026 19:49:18 GMT
 Set-Cookie: session=s.eyJ1aWQiOjEwNDIsIm9yZyI6ImFjbWUtYmlsbGluZyJ9.Qm9fK2; Domain=acme.local; Path=/; Secure; HttpOnly; SameSite=Lax
 X-Frame-Options: DENY
 $ px show 4 --header 'set-cookie'
@@ -90,14 +111,14 @@ px: 1 shown (newest first). More: --before-id 10
 10
 $ px ls --after-id 10 --follow 20s
 px: target acme
-11  12:31:00  chrome  POST 200  sse  3.6K  2.2s  app.acme.local:4443/api/v1/assistant/chat
-12  12:31:02  chrome  POST 204  http  0  5ms  telemetry.acme.local:4443/v1/metrics
+11  16:49:35  chrome  POST 200  sse  3.6K  2.2s  app.acme.local:4443/api/v1/assistant/chat
+12  16:49:38  chrome  POST 204  http  0  6ms  telemetry.acme.local:4443/v1/metrics
 px: 2 shown
 ```
 
 ### Replay with one change
 
-![px curl 7 --config turns Chrome's invoices request into a curl config with a cookie jar; replaying it with account=1043 returns another customer's invoices](docs/images/replay.webp)
+![px curl 6 --config turns Chrome's invoices request into a curl config with a cookie jar; replaying it with account=1043 returns another customer's invoices](docs/images/replay.webp)
 
 `px curl` copies Chrome's headers and cookies, and the replay goes through px
 with the agent's own label, so it lands in the history next to the original.
@@ -116,12 +137,12 @@ px: target acme
 $ px show 5 --ws --max 520
 px: target acme
 1  <  +0.000s  text  54  {"server":"live-3","session":"ws_7Kx2","type":"hello"}
-2  >  +0.003s  text  57  {"op":"subscribe","topics":["invoices.1042","assistant"]}
+2  >  +0.002s  text  57  {"op":"subscribe","topics":["invoices.1042","assistant"]}
 3  <  +0.003s  text  60  {"topics":["invoices.1042","assistant"],"type":"subscribed"}
 4  <  +0.701s  text  93  {"account":1042,"amount_cents":45600,"id":"INV-2207","status":"due","type":"invoice.updated"}
-5  <  +4.702s  text  33  {"t":1797089426313,"type":"ping"}
-6  >  +4.703s  text  31  {"op":"pong","t":1797089426313}
-7  <  +8.703s  text  33  {"t":179708…+1,999 chars: --max 2519
+5  <  +4.702s  text  33  {"t":1797104962999,"type":"ping"}
+6  >  +4.703s  text  31  {"op":"pong","t":1797104962999}
+7  <  +8.704s  text  33  {"t":179710…+1,039 chars: --max 1559
 ```
 
 `px body` prints a whole body, uncut, for a pipe or a file.
@@ -141,8 +162,8 @@ file: cdn.acme.local_4443/assets/app.js
 url: https://cdn.acme.local:4443/assets/app.js?v=9b70d3aa
 request: 14  sha256 de881f39404627d3cd259e940eff48653cd58de1da9570097225e370a3479ba3
 versions (newest first; git show COMMIT:cdn.acme.local_4443/assets/app.js):
-  b253a60  #14  2026-12-12 12:31:42
-  a796fea  #2  2026-12-12 12:30:26
+  387ac50  #14  2026-12-12 16:50:07
+  7d24d14  #3  2026-12-12 16:49:23
 loaded by (label, Sec-Fetch-Dest, Referer; newest request):
   chrome  script  origin https://app.acme.local:4443  #14
 loads (mirrored files whose requests had this URL as Referer):

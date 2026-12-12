@@ -1,0 +1,85 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Source of docs/images/arch.webp: the #shot element rendered at 2x in Chrome,
+     resized to 1800 px wide and saved as WebP at quality 92. -->
+<link rel="stylesheet" href="common.css">
+<style>
+  .client { left: 40px; width: 360px; }
+  .client .chip { position: absolute; right: 14px; top: 14px; }
+  .site { display: flex; align-items: center; gap: 8px; margin-top: 10px; font: 13px SFM, Menlo, monospace; color: #e6e9f2; }
+  .site svg { flex: none; }
+  .cmd { font: 12.5px SFM, Menlo, monospace; color: #e6e9f2; margin-top: 7px; }
+  .cmd span { color: #6f7891; }
+</style>
+<div id="shot" class="bg" style="width:1400px;height:752px">
+  <div class="kicker" style="left:42px;top:30px">Clients: target and label as proxy credentials</div>
+  <div class="card client" id="c1" style="top:58px">
+    <h3>Chrome profile</h3><div class="sub">px extension: target <b>acme</b>, label <b>alice</b></div>
+    <span class="chip">acme:alice</span>
+  </div>
+  <div class="card client" id="c2" style="top:150px">
+    <h3>Another Chrome profile</h3><div class="sub">a second test account, same target</div>
+    <span class="chip">acme:bob</span>
+  </div>
+  <div class="card client" id="c3" style="top:242px">
+    <h3>Agent shell</h3><div class="sub mono" style="font-size:11.5px">eval "$(px env -t acme --label claude)"</div>
+    <span class="chip">acme:claude</span>
+  </div>
+  <div class="card client" id="c4" style="top:334px">
+    <h3>Another target's test run</h3><div class="sub mono" style="font-size:11.5px">curl -x http://globex:ci@127.0.0.1:8090</div>
+    <span class="chip teal">globex:ci</span>
+  </div>
+
+  <div class="card px" id="px" style="left:520px;top:92px;width:380px">
+    <h3>px</h3>
+    <div class="sub mono" style="color:#cbbdff">127.0.0.1:8090 · one daemon for every client</div>
+    <div class="row"><span class="n">1</span><span><b>Username → target:</b> picks the store, body files and mirror the traffic goes to.</span></div>
+    <div class="row"><span class="n">2</span><span><b>Password → label:</b> tags every request, so <span class="mono">--label</span> tells clients apart.</span></div>
+    <div class="row"><span class="n">3</span><span><b>No or unknown target:</b> 407, with the command that fixes it.</span></div>
+    <div class="row"><span class="n">4</span><span><b>TLS through px's own CA;</b> bytes pass unchanged and streams flow as they arrive: SSE, HTTP/2, WebSockets.</span></div>
+  </div>
+
+  <div class="kicker" style="left:1022px;top:150px">The sites under test</div>
+  <div class="card" id="sites" style="left:1020px;top:176px;width:340px">
+    <h3>Upstream</h3>
+    <div class="site"><svg width="10" height="12" viewBox="0 0 10 12"><rect x="1" y="5" width="8" height="6.5" rx="1.5" fill="#8a93a8"/><path d="M3 5V3.6a2 2 0 0 1 4 0V5" stroke="#8a93a8" stroke-width="1.4" fill="none"/></svg>app.acme.com</div>
+    <div class="site"><svg width="10" height="12" viewBox="0 0 10 12"><rect x="1" y="5" width="8" height="6.5" rx="1.5" fill="#8a93a8"/><path d="M3 5V3.6a2 2 0 0 1 4 0V5" stroke="#8a93a8" stroke-width="1.4" fill="none"/></svg>cdn.acme.com</div>
+    <div class="site"><svg width="10" height="12" viewBox="0 0 10 12"><rect x="1" y="5" width="8" height="6.5" rx="1.5" fill="#8a93a8"/><path d="M3 5V3.6a2 2 0 0 1 4 0V5" stroke="#8a93a8" stroke-width="1.4" fill="none"/></svg>api.globex.io</div>
+  </div>
+
+    <div class="card" id="acme" style="left:520px;top:534px;width:410px">
+    <h3><span class="mono">~/.px/targets/acme/</span></h3>
+    <div class="file"><span class="mono">px.db</span><span>every request and response: headers, timing, label (SQLite)</span></div>
+    <div class="file"><span class="mono">bodies/</span><span>each body once, by SHA-256, compressed</span></div>
+    <div class="file"><span class="mono">static/</span><span>the JS and HTML seen, formatted, every version a git commit</span></div>
+  </div>
+  <div class="card" id="globex" style="left:950px;top:534px;width:410px">
+    <h3><span class="mono">~/.px/targets/globex/</span></h3>
+    <div class="file"><span class="mono">px.db</span><span>its own history, apart from acme's</span></div>
+    <div class="file"><span class="mono">bodies/</span><span>its own bodies</span></div>
+    <div class="file"><span class="mono">static/</span><span>its own mirror</span></div>
+  </div>
+
+  <div class="kicker" style="left:42px;top:508px">Agents read the history</div>
+  <div class="card" id="cli" style="left:40px;top:534px;width:360px">
+    <h3>px CLI</h3>
+    <div class="cmd">px ls --label alice <span># who did what</span></div>
+    <div class="cmd">px show 7 --resp --head <span># one part</span></div>
+    <div class="cmd">px curl 7 <span># replay as claude</span></div>
+    <div class="cmd">px static ls <span># the mirror</span></div>
+    <div class="sub" style="margin-top:10px">20 rows, bodies cut at 2,000 characters; every cut names the flag that prints the rest.</div>
+  </div>
+</div>
+<script src="wires.js"></script>
+<script>
+document.fonts.ready.then(() => drawWires([
+  ["c1", "r", "px", "l", { color: "purple", d2: -60 }],
+  ["c2", "r", "px", "l", { color: "purple", d2: -20 }],
+  ["c3", "r", "px", "l", { color: "purple", d2: 20 }],
+  ["c4", "r", "px", "l", { color: "teal", d2: 60 }],
+  ["px", "r", "sites", "l", { both: true, label: "its own TLS to each", ly: -16, lx: 6 }],
+  ["px", "b", "acme", "t", { color: "purple", d1: -20, d2: -15, label: "acme:alice, acme:bob, acme:claude", at: 0.5 }],
+  ["px", "b", "globex", "t", { color: "teal", d1: 150, d2: -150, label: "globex:ci", at: 0.55 }],
+  ["acme", "l", "cli", "r", { dash: true, label: "px -t acme", ly: -14 }],
+]));
+</script>

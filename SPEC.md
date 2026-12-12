@@ -380,6 +380,8 @@ It also says:
 The CLI must be usable without the skill: `--help` alone should be enough.
 
 The README covers people:
+- **How it works:** two diagrams, one of clients, px, the sites and the target folders, one of a request's path through px.
+- **What an agent sees:** real output from one session, as screenshots and text.
 - **Install:** `go install ./cmd/px` in the clone, with `$(go env GOPATH)/bin` on PATH. Keep the clone, since each profile loads `extension/` from it.
 - **Trusting the CA**, in one of two ways:
   - in the keychain with the command `px ca` prints, which asks for the password and makes every app on this Mac trust px;
