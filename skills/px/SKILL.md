@@ -1,0 +1,150 @@
+---
+name: px
+description: px, the HTTP(S) proxy that records a target's traffic for security testing. Use to send requests through px, read its history (requests, SSE streams, WebSocket frames), replay a request with curl, or read the mirror of the JS and HTML the browser loaded.
+---
+
+# px
+
+px is a proxy with a queryable history, one instance per target, shared by
+Chrome, you and other agents, each sending with a label. `px CMD --help` lists
+every flag; this file gives the workflows.
+
+## Rules
+
+- **Small output.** Everything px prints lands in your context, so it prints
+  little: 20 rows, header values cut at 200 characters, bodies at 2,000, at
+  most 10,000 characters per command. Ask for the part you need, and widen only
+  when that part says you must.
+- **Every cut names its flag**, such as `…+48,210 chars: --max 50300`, or
+  `More: --before-id 4790` on stderr. Use it only when you need the rest.
+- **`px body` always goes to a pipe or a file** (`px body 42 | jq .user`,
+  `px body 42 > /tmp/42.json`): it prints a whole body, uncut.
+- **Quote every regex** in single quotes; zsh rejects a bare `?` or `*`.
+  `--host`, `--method`, `--status` and `--label` match the whole value
+  (`--host '.*\.acme\.com'`); `--path` and `--ct` search.
+- **Data is on stdout; notes are on stderr**: the instance used, `0 matches`.
+- **Instances are shared** with Chrome and other agents: stop or prune only yours.
+
+## Start or join an instance
+
+```sh
+px ps              # names, state, ports, store sizes
+px start acme      # only when no instance serves your target
+```
+
+With several running, add `-i NAME` to every command. Set the proxy and send
+in one shell command, since your shell may not keep variables between calls:
+
+```sh
+eval "$(px env --label me)" && curl -s https://acme.com/api/me
+```
+
+`px env` routes curl, Node and Python through px with your label and its CA;
+when it fails, `&&` stops curl from going around px. Without a label px
+answers 407, and curl shows only `CONNECT tunnel failed, response 407`.
+
+## Find requests
+
+```sh
+px ls --host '.*\.acme\.com' --not-path 'metrics|\.png$'
+px ls --method 'POST' --status '5..' --since 10m
+px ls --host 'api\.acme\.com' --resp 'reset_token' --limit 5
+px hosts
+```
+
+A row not done shows `pending`, `aborted` or `error` in place of its duration;
+a 502 marked `error` is px's failed dial, not the server. `--req` and `--resp` decode
+every body they meet, so narrow with `--host` first.
+
+## Read one request
+
+```sh
+px show 42 --resp --head                   # status line and headers
+px show 42 --header 'set-cookie|location'  # matching headers, values whole
+px show 42 --body                          # the response body alone, cut
+px show 42 --req                           # what was sent
+px body 42 | jq '.data.items[0].id'        # one field of a JSON body
+```
+
+## Read a streamed AI reply (SSE)
+
+```sh
+px ls --sse --limit 5
+px show 42 --sse-text           # lists the JSON paths: events, length, preview
+px show 42 --sse-text --sse-path 'choices.delta.content'
+```
+
+Pick the path yourself, since thinking text or padding can look like the reply.
+`--sse` gives each event and offset; odd formats: `px body 42 | sed -n 's/^data: //p' | jq`.
+
+## Catch the request a click causes
+
+Note the newest id first, since the click may land before your next command:
+
+```sh
+px ls --ids --limit 1               # prints, say, 4810; now ask for the click
+px ls --after-id 4810 --follow 60s  # rows as they finish, for up to 60 s
+```
+
+## Replay with one change
+
+```sh
+px curl 42 > /tmp/r.sh    # curl through px with your label; edit it, then:
+sh /tmp/r.sh
+```
+
+A long, binary or CR-holding body goes to the `exports/42.body` file it names:
+edit that. `--direct` drops the proxy, for a PoC. For many replays:
+
+```sh
+px curl 42 --config /tmp/r.curlrc
+curl -K /tmp/r.curlrc 'https://acme.com/api/items?id=2'
+curl -K /tmp/r.curlrc -H 'Content-Type: application/json' -d '{"id":3}' https://acme.com/api/items
+```
+
+Its cookies live in `/tmp/r.curlrc.jar`, which curl reads and updates, so
+cookies the server sets carry into the next replay. With `-d`, add the
+`Content-Type`, or curl sends form-urlencoded.
+
+## Read WebSocket frames
+
+```sh
+px show 42 --ws                                 # > sent, < received
+px show 42 --ws --max 999999999 > /tmp/42.ws    # every frame, into a file
+rg 'session' /tmp/42.ws                         # --req/--resp skip frames
+```
+
+## Read the mirror
+
+px writes the JS it sees, and the HTML a browser loaded as a page, formatted,
+into a git folder. `px static ls` names it on stderr (`px: mirror: DIR`):
+
+```sh
+px static ls --path 'main'
+rg -o '.{0,80}apiKey.{0,80}' DIR/app.acme.com    # a hit inside a minified line
+```
+
+The layout, also in the folder's README.md, is `DIR/<host>/<path>`:
+- the host lowercased, characters outside `a-z 0-9 . -` as `_`, plus `_PORT`
+  unless the port is 80 or 443; the query is dropped;
+- JS ends in `.js` or `.mjs` and HTML in `.html` or `.htm`, else that is
+  added; a path ending in `/` is `index.js` or `index.html`;
+- inline scripts are `<page>.inline-N.js`.
+
+Every version is a commit. Read old ones with `git show`, since a checkout
+would leave an old file looking current:
+
+```sh
+git -C DIR log --oneline -5 -- app.acme.com/assets/main.js
+git -C DIR show 3f1a27c:app.acme.com/assets/main.js | rg -o '.{0,80}apiKey.{0,80}'
+```
+
+## Find which page loads a JS file
+
+```sh
+px static info cdn.vendor.com/sdk/loader.js
+```
+
+`loaded by` gives each fetch's label, `Sec-Fetch-Dest` and Referer; `loads`,
+the mirrored files it loaded. A same-origin Referer names the page or importing
+script; a cross-origin one only `origin https://host`. No Referer, no guess.

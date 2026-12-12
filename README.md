@@ -6,9 +6,6 @@ it, records everything per target, and answers history queries in output short
 enough for an agent's context. It also mirrors the JS and HTML it sees into a
 git-versioned folder.
 
-> Status: the proxy, history, `curl` replay, WebSockets, the mirror, `prune`
-> and the Chrome extension work. The agent skill is in progress.
-
 ## Install
 
 ```sh
@@ -48,6 +45,13 @@ a label.
 One profile serves one target. Disable Caido's extension in a px profile, since
 both set Chrome's proxy. A new label applies only after quitting Chrome (⌘Q) or
 opening `chrome://restart`, because Chrome caches proxy credentials.
+
+## The agent skill
+
+`skills/px/SKILL.md` teaches an agent px's workflows: reading one part of a
+request, an AI chat's streamed reply, the request a click causes, replays with
+curl, and the mirror. Link it into your agent's skills folder, for Claude Code
+`ln -s "$PWD/skills/px" ~/.claude/skills/px`. Without it, `px --help` is enough.
 
 ## The mirror
 
