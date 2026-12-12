@@ -215,7 +215,7 @@ Flags:
   --max N          characters: header values, bodies, SSE and frame output
   --sse            SSE events: number, time offset, event=, id=, data
   --sse-text       the events' text joined; JSON data needs --sse-path,
-                   and without it the candidate paths are listed
+                   and without it 20 candidate paths (--max: all)
   --sse-path P     key path in each event's JSON, array indices ignored
   --ws             WebSocket frames: direction, offset, opcode, length, payload
   -i NAME          instance
@@ -269,7 +269,7 @@ func setupShow(fs *flag.FlagSet) func([]string) error {
 		case *ws:
 			return showWS(db, in.dir, r, *max)
 		case *sse || *sseText || *ssePath != "":
-			return showSSE(db, in.dir, r, *sseText || *ssePath != "", *ssePath, *max)
+			return showSSE(db, in.dir, r, *sseText || *ssePath != "", *ssePath, *max, isSet(fs, "max"))
 		}
 		sides := []int{0, 1}
 		if *req && !*resp {
@@ -463,7 +463,7 @@ func parseSSE(b string) []sseEvent {
 	return evs
 }
 
-func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int) error {
+func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int, maxSet bool) error {
 	if r.kind != "sse" {
 		return usage("request %d is not an SSE response (Content-Type %q): px show %d --resp --body", r.id, r.ctype, r.id)
 	}
@@ -580,22 +580,29 @@ func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int) er
 		return nil
 	}
 	sort.SliceStable(order, func(i, j int) bool { return order[i].text.Len() > order[j].text.Len() })
-	shown := order
-	if len(shown) > 20 {
-		shown = shown[:20]
-	}
-	cutAny := false
-	for _, c := range shown {
+	// A list of 20 paths; an explicit --max lists them all, cut at --max chars.
+	var all, out strings.Builder
+	shown, cutAny := 0, false
+	for i, c := range order {
 		prev := strings.ReplaceAll(c.text.String(), "\n", `\n`)
 		if utf8.RuneCountInString(prev) > 60 {
 			prev = prev[:runeOffset(prev, 60)] + "…"
 		}
 		line, ct := cutLine(fmt.Sprintf("%s  %d events  %s chars  %q", c.path, c.events, comma(utf8.RuneCountInString(c.text.String())), prev), 160)
-		cutAny = cutAny || ct
-		stdout.printf("%s\n", line)
+		all.WriteString(line + "\n")
+		if i < 20 || maxSet {
+			out.WriteString(line + "\n")
+			cutAny = cutAny || ct
+			shown++
+		}
 	}
-	if len(order) > len(shown) {
-		note("%d of %d paths shown, longest first", len(shown), len(order))
+	if maxSet {
+		stdout.printf("%s", cutBlock(out.String(), max))
+	} else {
+		stdout.printf("%s", out.String())
+	}
+	if len(order) > shown {
+		note("%d of %d paths shown, longest first. All: --max %d", shown, len(order), utf8.RuneCountInString(all.String()))
 	}
 	if cutAny {
 		note("lines ending in … were cut at 160 chars")

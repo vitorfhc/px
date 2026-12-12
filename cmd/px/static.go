@@ -23,7 +23,7 @@ history) and the mirrored files it loaded.
   -i NAME      instance
   --host RE    the URL's host matches RE in whole (case ignored)
   --path RE    the file's path matches RE anywhere
-  --limit N    lines per list (default 50 for ls, 20 for each list in info)
+  --limit N    lines per list (default 20)
 
 Examples:
   px static ls --path 'main'
@@ -57,7 +57,7 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 			if len(args) > 1 {
 				return usage("px static ls takes no arguments: px static --help")
 			}
-			n := 50
+			n := 20
 			if *limit > 0 {
 				n = *limit
 			}
@@ -120,7 +120,7 @@ func staticLs(db *sql.DB, in *instance, host, path string, limit int) error {
 	case total == 0:
 		note("0 files. The mirror holds JS, and HTML a browser loaded as a page, from 2xx responses")
 	case shown < total:
-		note("%d of %d shown. More: --limit %d, or narrow with --host/--path", shown, total, total)
+		note("%d shown. More: --limit %d, or narrow with --host/--path", shown, total)
 	}
 	return nil
 }

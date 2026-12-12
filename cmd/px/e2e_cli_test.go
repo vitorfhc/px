@@ -3,10 +3,17 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -257,5 +264,59 @@ func TestHelp(t *testing.T) {
 				t.Errorf("px %s --help doesn't list -%s", c.name, f.Name)
 			}
 		})
+	}
+}
+
+func TestCAImport(t *testing.T) {
+	p := &pxi{t: t, home: newHome(t), name: "t", port: freePort(t)}
+	dir := t.TempDir()
+	write := func(name, typ string, der []byte) string {
+		f := filepath.Join(dir, name)
+		if err := os.WriteFile(f, pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	newCert := func(name string, ca bool) (string, string) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+			IsCA: ca, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return write(name+".crt", "CERTIFICATE", der), write(name+".key", "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key))
+	}
+	caCrt, caKey := newCert("imported CA", true)
+	leafCrt, leafKey := newCert("not a CA", false)
+	if _, errs, code := p.px("ca", "--import", caCrt, leafKey); code != 2 || !strings.Contains(errs, "does not match") {
+		t.Errorf("a key that doesn't match: exit %d %s", code, errs)
+	}
+	if _, errs, code := p.px("ca", "--import", leafCrt, leafKey); code != 2 || !strings.Contains(errs, "is not a CA") {
+		t.Errorf("a cert that isn't a CA: exit %d %s", code, errs)
+	}
+	out, errs, code := p.px("ca", "--import", caCrt, caKey)
+	if code != 0 || !strings.Contains(errs, `imported "imported CA"; it applies from the next px start`) || !strings.Contains(out, "spki: ") {
+		t.Fatalf("ca --import: exit %d\n%s%s", code, out, errs)
+	}
+
+	// px now signs with the imported CA: a client that trusts only it gets through.
+	p.serve()
+	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hi") }), true)
+	b, _ := os.ReadFile(caCrt)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(b)
+	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(p.proxyURL("ca")), TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	resp, err := c.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if issuer := resp.TLS.PeerCertificates[0].Issuer.CommonName; issuer != "imported CA" {
+		t.Fatalf("leaf issued by %q", issuer)
 	}
 }
