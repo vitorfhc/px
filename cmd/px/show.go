@@ -479,9 +479,14 @@ func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int, ma
 	if err != nil {
 		return fmt.Errorf("%v: px body %d --raw", err, r.id)
 	}
-	b, err := io.ReadAll(dec)
+	// A stream that decodes to more than 20 MB, a gzip bomb for one, is cut there.
+	b, err := io.ReadAll(io.LimitReader(dec, maxDecoded+1))
 	if err != nil {
 		return fmt.Errorf("body %d: %v", r.id, err)
+	}
+	if len(b) > maxDecoded {
+		b = b[:maxDecoded]
+		note("only the events in the first 20 MB are shown; all of them: px body %d", r.id)
 	}
 	evs := parseSSE(string(b))
 	if !text {

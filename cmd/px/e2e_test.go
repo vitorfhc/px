@@ -486,6 +486,23 @@ func TestShowViews(t *testing.T) {
 	if !strings.Contains(cutHead, "…+") || !strings.Contains(cutHead, "--max") {
 		t.Errorf("long header not cut with a note:\n%s", cutHead)
 	}
+
+	// An SSE stream that gunzips to 25 MB is read only to 20 MB.
+	bomb := gz(bytes.Repeat([]byte("data: x\n\n"), 25<<20/9))
+	s2 := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Write(bomb)
+	}), true)
+	if resp, err = p.client("a", true).Get(s2.URL + "/bomb"); err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	id = p.lastID()
+	if _, errs, code := p.px("show", id, "--sse"); code != 0 || !strings.Contains(errs, "only the events in the first 20 MB are shown; all of them: px body "+id) {
+		t.Errorf("show --sse on 25 MB: exit %d %s", code, errs)
+	}
 }
 
 func TestEncodings(t *testing.T) {

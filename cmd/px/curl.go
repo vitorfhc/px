@@ -88,28 +88,37 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 			hdrs = append(hdrs, hdr{k, v})
 			has[lk] = true
 		}
-		var body []byte
+		data := ""
 		if r.reqHash != "" {
 			rc, _, err := openSide(db, in.dir, r, 0)
 			if err != nil {
 				return err
 			}
-			body, err = io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
+			defer rc.Close()
+			head := make([]byte, 8001) // 2,000 characters take at most 8,000 bytes
+			n, err := io.ReadFull(rc, head)
+			if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 				return err
 			}
-		}
-		data := ""
-		if len(body) > 0 {
-			if inlineText(body) {
-				data = sq(string(body))
-			} else {
+			if head = head[:n]; n <= 8000 && inlineText(head) {
+				data = sq(string(head))
+			} else if n > 0 {
 				p := filepath.Join(in.dir, "exports", strconv.FormatInt(id, 10)+".body")
 				if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 					return err
 				}
-				if err := os.WriteFile(p, body, 0600); err != nil {
+				f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+				if err != nil {
+					return err
+				}
+				_, err = f.Write(head)
+				if err == nil {
+					_, err = io.Copy(f, rc)
+				}
+				if cerr := f.Close(); err == nil {
+					err = cerr
+				}
+				if err != nil {
 					return err
 				}
 				data = sq("@" + p)
@@ -117,7 +126,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		}
 		// curl adds these unless told not to; the recorded request didn't have them.
 		for _, k := range []string{"User-Agent", "Accept", "Content-Type"} {
-			if !has[strings.ToLower(k)] && (k != "Content-Type" || len(body) > 0) {
+			if !has[strings.ToLower(k)] && (k != "Content-Type" || data != "") {
 				hdrs = append(hdrs, hdr{k + ":", ""})
 			}
 		}
@@ -125,7 +134,7 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 		switch {
 		case r.method == "HEAD":
 			method = "--head"
-		case r.method == "GET" && len(body) == 0, r.method == "POST" && len(body) > 0:
+		case r.method == "GET" && data == "", r.method == "POST" && data != "":
 		default:
 			method = "-X " + sq(r.method)
 		}

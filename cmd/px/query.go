@@ -185,7 +185,7 @@ func (w *where) resolveHosts(db *sql.DB) error {
 		if err != nil {
 			return err
 		}
-		var match []any
+		var match []string
 		for rows.Next() {
 			var s string
 			rows.Scan(&s)
@@ -200,8 +200,10 @@ func (w *where) resolveHosts(db *sql.DB) error {
 			}
 			continue
 		}
-		w.conds = append(w.conds, "host "+h.not+"IN (?"+strings.Repeat(",?", len(match)-1)+")")
-		w.args = append(w.args, match...)
+		// One parameter: SQLite takes at most 32,766, and a store can hold more hosts.
+		b, _ := json.Marshal(match)
+		w.conds = append(w.conds, "host "+h.not+"IN (SELECT value FROM json_each(?))")
+		w.args = append(w.args, string(b))
 	}
 	w.hostRE, w.notHostRE = nil, nil
 	return nil

@@ -345,3 +345,32 @@ func TestCAImport(t *testing.T) {
 		t.Fatalf("leaf issued by %q", issuer)
 	}
 }
+
+// TestManyHosts: a host regex matching more hosts than SQLite takes
+// parameters, as after vhost or subdomain brute forcing.
+func TestManyHosts(t *testing.T) {
+	p := startPx(t, "--no-mirror")
+	p.stop()
+	db, err := openWrite(filepath.Join(p.home, "instances", "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, _ := db.Begin()
+	for i := 1; i <= 40000; i++ {
+		if _, err := tx.Exec(`INSERT INTO requests(id,seq,start_ms,label,proto,scheme,host,port,method,path,state)
+			VALUES(?,?,?,'a','h1','https',?,443,'GET','/','done')`, i, i, i, fmt.Sprintf("h%05d.acme.test", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	p.serve()
+	for args, want := range map[string]string{"ls --host h\\d+\\.acme\\.test": "h40000", "ls --not-host h0.*": "h40000", "hosts --host h.*": "h00001"} {
+		out := p.pxOK(append(strings.Fields(args), "--limit", "1")...)
+		if strings.Count(out, "\n") != 1 || !strings.Contains(out, want+".acme.test") {
+			t.Errorf("px %s: %q", args, out)
+		}
+	}
+}
