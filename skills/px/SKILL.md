@@ -107,6 +107,24 @@ curl -K /tmp/r.curlrc -H 'Content-Type: application/json' -d '{"id":3}' https://
 Cookies live in `/tmp/r.curlrc.jar`, which curl reads and updates, so they carry
 into the next replay. With `-d`, add the `Content-Type`, or curl sends form-urlencoded.
 
+## Delete traffic
+
+`px prune` deletes matching requests, their bodies and frames for good. It
+runs only while px is stopped, and `px stop` stops every target, so it pauses
+capture for the user and other agents: confirm with the user before stopping px
+or deleting, and `px start` again afterwards.
+
+```sh
+px ls -t acme --limit 5000 | awk '{print $3}' | sort | uniq -c   # labels and counts
+px stop && px prune -t acme --label 'a|b' --dry-run             # counts only
+px prune -t acme --label 'a|b' && px start
+```
+
+- Use the exact target name from `px ps`; a name the user gives may differ.
+- There is no `--not-label`, and RE2 has no lookahead: to keep labels X and Y,
+  list the labels that exist and name the ones to delete. Labels match whole,
+  so `hacking` does not match `hacking01`.
+
 ## Read WebSocket frames
 
 ```sh
