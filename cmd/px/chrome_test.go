@@ -8,11 +8,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,18 +114,30 @@ func TestChrome(t *testing.T) {
 	}
 	defer chromedp.Cancel(bctx) // closes the browser this test started
 
-	var extID string
-	for i := 0; i < 100 && extID == ""; i++ {
+	// Chrome names an unpacked extension by the SHA-256 of its path, in a-p.
+	sum := sha256.Sum256([]byte(ext))
+	extID := strings.Map(func(r rune) rune {
+		if r <= '9' {
+			return 'a' + r - '0'
+		}
+		return 'k' + r - 'a'
+	}, hex.EncodeToString(sum[:16]))
+	var workers []string
+	for i := 0; i < 100; i++ {
 		ts, _ := chromedp.Targets(bctx)
+		workers = workers[:0]
 		for _, tg := range ts {
-			if rest, ok := strings.CutPrefix(tg.URL, "chrome-extension://"); ok && tg.Type == "service_worker" {
-				extID, _, _ = strings.Cut(rest, "/")
+			if tg.Type == "service_worker" {
+				workers = append(workers, tg.URL)
 			}
+		}
+		if slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
+			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if extID == "" {
-		t.Fatal("the extension didn't load")
+	if !slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
+		t.Fatalf("the extension %s didn't load; service workers: %v", extID, workers)
 	}
 
 	// The popup, opened as a tab.

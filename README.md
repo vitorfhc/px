@@ -13,8 +13,8 @@ git clone https://github.com/vitorfhc/px && cd px
 go install ./cmd/px          # needs Go 1.27; puts px in $(go env GOPATH)/bin
 ```
 
-Keep the clone: each Chrome profile loads the extension from its `extension/`
-folder.
+Keep `$(go env GOPATH)/bin` on your PATH, and keep the clone: each Chrome
+profile loads the extension from its `extension/` folder.
 
 ## Quick start
 
