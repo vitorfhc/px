@@ -135,7 +135,7 @@ px show 42 --ws --max 999999999 > /tmp/42.ws    # every frame, for rg (--req/--r
 ## Show the user the traffic
 
 `px ui --open` starts the read-only web page (127.0.0.1:8091, live, with
-highlighting) for a person to browse; `px ui stop` ends it. `px autostart on`
+highlighting; the link it prints carries a token) for a person to browse; `px ui stop` ends it. `px autostart on`
 makes px and the page start at login: only run it when the user asks, since it
 writes LaunchAgents or systemd units. Any change to `cmd/px/web/` goes through
 the `frontend-design` and `ponytail` skills in `.claude/skills`.

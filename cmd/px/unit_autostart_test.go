@@ -18,4 +18,10 @@ func TestAutostartFiles(t *testing.T) {
 			t.Errorf("unit lacks %q:\n%s", w, u)
 		}
 	}
+	if u := unit(services[0], "/opt/p x/px", "/home/jo smith/.px"); !strings.Contains(u, `Environment="PX_HOME=/home/jo smith/.px"`) || !strings.Contains(u, `ExecStart="/opt/p x/px" serve`) {
+		t.Errorf("unit with spaces:\n%s", u)
+	}
+	if u := unit(services[0], "/a$b/px", "/h%m"); !strings.Contains(u, "/a$$b/px") || !strings.Contains(u, "/h%%m") {
+		t.Errorf("unit escapes:\n%s", u)
+	}
 }

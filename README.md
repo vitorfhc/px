@@ -233,15 +233,23 @@ Chrome caches proxy credentials.
 like `px start`; `px ui stop` ends it). It lists requests newest first,
 filters by search, host and status class, and shows headers and bodies with
 syntax highlighting, WebSocket frames, and Copy as cURL. It updates every
-second: new rows slide in at the top, and when you have scrolled down or
-selected a request, nothing moves and a "N new requests" pill offers the jump.
-Keys: `j`/`k` move, `1`/`2` switch request and response, `/` searches, `g` goes
-to the top. It reads the stores directly, so it works with px stopped, sends
-nothing and changes nothing. It loads Tailwind from a CDN, so it needs network.
+second: when you are at the top, new rows slide in; when you have scrolled
+down, nothing moves and a "N new requests" pill offers the jump. Keys: `j`/`k`
+move, `1`/`2` switch request and response, `/` searches, `g` goes to the top.
 
-`px autostart on` starts px and the page at login and restarts them if they
-die: LaunchAgents on macOS, `systemd --user` units on Linux. A clean `px stop`
-stays stopped until the next login; `px autostart off` removes both.
+It reads the stores directly, so it works with px stopped, sends nothing and
+changes nothing, and needs no network. Because it shows every cookie px saw,
+it asks for a token: `px ui` prints a link with it, the page keeps it in a
+cookie, and it lives in `~/.px/ui.json` (mode 0600), so other users and
+programs on this machine can't read the traffic. Bodies are cut at 1 MB.
+After changing classes in `cmd/px/web`, run `scripts/tailwind.sh` (needs node)
+to rebuild `web/tailwind.css`.
+
+`px autostart on` starts px and the page when you log in and restarts them if
+they die: LaunchAgents on macOS (which can't run before login), `systemd --user`
+units on Linux (with linger, so they start at boot). A clean `px stop` stays
+stopped until the next login; `px autostart off` removes both. It never stops
+a px that is already running.
 
 ## The agent skill
 

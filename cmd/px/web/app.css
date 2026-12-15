@@ -2,8 +2,8 @@
   color-scheme: light dark;
   --bg: #f4f6f8; --panel: #ffffff; --raise: #eef1f5; --line: #dde2e9;
   --fg: #1a1f27; --dim: #66707f; --accent: #3558e6; --sel: #e6ecfd;
-  --ok: #1f9d6b; --redir: #5b7aa6; --warn: #b7791f; --bad: #d23b3b;
-  --t-key: #2447c4; --t-str: #1b7a4b; --t-num: #a8530f; --t-lit: #8a3aa8; --t-pun: #8a93a1; --t-tag: #b02a5b; --t-com: #8a93a1;
+  --ok: #157a50; --redir: #46659a; --warn: #8f5a0a; --bad: #c22f2f;
+  --t-key: #2447c4; --t-str: #1b7a4b; --t-num: #a8530f; --t-lit: #8a3aa8; --t-pun: #6c7584; --t-tag: #b02a5b; --t-com: #667080;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -42,3 +42,4 @@ body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-se
 .body { white-space: pre; tab-size: 2; line-height: 1.55; }
 .body.wrap { white-space: pre-wrap; word-break: break-all; }
 .tab[aria-selected=true] { border-bottom-color: var(--accent); color: var(--fg); }
+#list { overflow-anchor: none; } /* app.js keeps the reader's place itself */

@@ -20,7 +20,7 @@ const api = async (path, params) => {
 const S = {
   target: '', q: '', host: '', status: '', live: true,
   rows: new Map(), els: new Map(), cursor: 0, oldest: 0, more: false,
-  sel: 0, tab: 'resp', unseen: 0, gen: 0, selRow: null,
+  sel: 0, tab: 'resp', unseen: 0, gen: 0, loading: false, watch: new Set(),
 };
 const list = $('list');
 
@@ -89,8 +89,33 @@ function prepend(rows, quiet) {
     showPill();
   }
   S.cursor = Math.max(S.cursor, rows[0].id);
+  trim();
   updateCount();
 }
+const CAP = 1000;
+// Drop the oldest rows below the viewport once the list is long; older ones stay one scroll away.
+function trim() {
+  const edge = list.getBoundingClientRect().bottom;
+  let cut = false;
+  while (S.rows.size > CAP && list.lastElementChild && list.lastElementChild.getBoundingClientRect().top > edge) {
+    const id = +list.lastElementChild.dataset.id;
+    list.lastElementChild.remove(); S.rows.delete(id); S.els.delete(id);
+    cut = true;
+  }
+  if (cut) { S.oldest = +list.lastElementChild.dataset.id; S.more = true; }
+}
+// A late row (it was in flight when the cursor passed it) goes where its id belongs.
+function insertSorted(r) {
+  if (S.rows.has(r.id)) return;
+  S.rows.set(r.id, r);
+  const li = rowEl(r);
+  li.classList.add('fresh');
+  S.els.set(r.id, li);
+  for (const x of list.children) if (+x.dataset.id < r.id) { x.before(li); return updateCount(); }
+  list.append(li);
+  updateCount();
+}
+
 function append(rows) {
   const frag = document.createDocumentFragment();
   for (const r of rows) {
@@ -125,12 +150,14 @@ const params = () => ({ target: S.target, q: S.q, host: S.host, status: S.status
 
 async function reload() {
   const gen = ++S.gen;
+  S.loading = true; S.watch.clear();
   S.rows.clear(); S.els.clear(); list.replaceChildren(); S.unseen = 0; showPill();
   $('empty').classList.add('hidden');
   try {
     const j = await api('requests', { ...params(), limit: 60 });
     if (gen !== S.gen) return;
     S.cursor = j.max_id; S.more = j.more;
+    for (const id of j.pending) S.watch.add(id);
     prepend(j.rows, true);
     S.cursor = Math.max(S.cursor, j.max_id);
     S.oldest = j.rows.length ? j.rows[j.rows.length - 1].id : 0;
@@ -140,6 +167,7 @@ async function reload() {
       : 'No traffic yet. Send requests through px: eval "$(px env -t ' + S.target + ' --label me)" && curl https://example.com';
     setDot('ok');
   } catch (e) { fail(e); }
+  if (gen === S.gen) S.loading = false;
 }
 let loadingOlder = false;
 async function loadOlder() {
@@ -162,20 +190,30 @@ function setDot(state) {
 function fail(e) { console.warn(e); setDot('bad'); }
 
 async function poll() {
-  if (S.live && !document.hidden && S.target) {
+  if (S.live && !document.hidden && S.target && !S.loading) {
     const gen = S.gen;
     try {
       const j = await api('requests', { ...params(), after_id: S.cursor, limit: 200 });
       if (gen === S.gen) {
         S.cursor = Math.max(S.cursor, j.more ? (j.rows[0]?.id || S.cursor) : j.max_id);
         prepend(j.rows);
-        const open = [...S.rows.values()].filter((r) => r.state === 'pending').slice(0, 50).map((r) => r.id);
-        if (open.length) {
-          const u = await api('requests', { target: S.target, ids: open.join(',') });
-          if (gen === S.gen) for (const r of u.rows) {
-            const was = S.rows.get(r.id);
-            patchRow(r);
-            if (r.id === S.sel && was && was.state !== r.state) openDetail(r.id, true);
+        for (const id of j.pending) S.watch.add(id);
+        // Rows still in flight, shown or not: read them again until they finish.
+        const open = new Set(S.watch);
+        for (const r of S.rows.values()) if (r.state === 'pending') open.add(r.id);
+        if (open.size) {
+          const ids = [...open].sort((a, b) => b - a).slice(0, 200);
+          const u = await api('requests', { ...params(), ids: ids.join(',') });
+          if (gen === S.gen) {
+            for (const r of u.rows) {
+              const was = S.rows.get(r.id);
+              if (!was) insertSorted(r);
+              else {
+                patchRow(r);
+                if (r.id === S.sel && was.state !== r.state) openDetail(r.id, true);
+              }
+            }
+            S.watch = new Set(u.pending);
           }
         }
         setDot('ok');
@@ -191,7 +229,6 @@ async function select(id) {
   S.sel = id;
   for (const [i, el] of S.els) el.setAttribute('aria-selected', String(i === id));
   S.els.get(id)?.scrollIntoView({ block: 'nearest' });
-  S.selRow = S.rows.get(id);
   await openDetail(id, false);
 }
 let detailData = null;
@@ -245,8 +282,9 @@ function renderDetail(keepScroll) {
 function copyBtn(label, get) {
   const b = h('button', 'chip hover:text-[var(--fg)]', label);
   b.onclick = async () => {
-    await navigator.clipboard.writeText(get());
-    b.textContent = 'Copied'; setTimeout(() => (b.textContent = label), 1200);
+    try { await navigator.clipboard.writeText(get()); b.textContent = 'Copied'; }
+    catch { b.textContent = 'Copy blocked'; }
+    setTimeout(() => (b.textContent = label), 1200);
   };
   return b;
 }
@@ -293,7 +331,7 @@ function bodyView(side) {
   const ct = hdr(side.h, 'content-type');
   const kind = detectKind(ct, b.text);
   let text = b.text;
-  if (pretty && kind === 'json') { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* keep raw */ } }
+  if (pretty && kind === 'json') text = prettyJSON(text);
   const pre = h('pre', 'body mono text-[12px] select-text' + (wrap ? ' wrap' : ''));
   pre.append(...(text.length > MAX_HL ? [text] : highlight(text, kind)));
   const bar = h('div', 'flex items-center gap-2 mb-2 text-[var(--dim)] text-xs',
@@ -306,6 +344,28 @@ function bodyView(side) {
   if (b.truncated) wrapEl.append(h('div', 'mb-2 text-[var(--warn)] text-xs', 'Cut at 1 MB. px body ID prints the whole body.'));
   wrapEl.append(pre);
   return wrapEl;
+}
+// Re-indents the text as sent. Parsing and stringifying would round big integers,
+// drop duplicate keys and reorder numeric keys, which hides what a tester looks for.
+function prettyJSON(t) {
+  try { JSON.parse(t); } catch { return t; }
+  let o = '', ind = 0, str = false, esc = false;
+  const nl = () => '\n' + '  '.repeat(ind);
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (str) { o += c; if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') str = false; continue; }
+    if (c === '"') { str = true; o += c; }
+    else if (c === '{' || c === '[') {
+      let j = i + 1;
+      while (/\s/.test(t[j])) j++;
+      if (t[j] === (c === '{' ? '}' : ']')) { o += c + t[j]; i = j; } else { ind++; o += c + nl(); }
+    }
+    else if (c === '}' || c === ']') { ind--; o += nl() + c; }
+    else if (c === ',') o += c + nl();
+    else if (c === ':') o += ': ';
+    else if (!/\s/.test(c)) o += c;
+  }
+  return o;
 }
 function toggle(label, on, enabled, set) {
   const b = h('button', 'chip', label);
@@ -419,7 +479,7 @@ async function loadHosts() {
     const sel = $('host');
     sel.replaceChildren(h('option', '', 'All hosts'));
     sel.firstChild.value = '';
-    for (const x of j.hosts) { const o = h('option', '', `${x.host} (${x.n})`); o.value = x.host.replace(/:\d+$/, ''); sel.append(o); }
+    for (const x of j.hosts) { const o = h('option', '', `${x.host} (${x.n})`); o.value = x.host; sel.append(o); }
   } catch (e) { fail(e); }
 }
 async function switchTarget(name) {
@@ -429,16 +489,20 @@ async function switchTarget(name) {
   await Promise.all([loadHosts(), reload()]);
 }
 
-(async function init() {
-  chips();
+chips();
+let polling = false;
+async function init() {
+  const msg = (t) => { $('empty').classList.remove('hidden'); $('empty').textContent = t; };
   try {
     const { targets } = await api('targets');
-    if (!targets.length) { $('empty').classList.remove('hidden'); $('empty').textContent = 'No targets yet. Add one: px target add NAME'; return; }
+    if (!targets.length) { msg('No targets yet. Add one: px target add NAME'); return setTimeout(init, 3000); }
+    $('target').replaceChildren();
     for (const t of targets) { const o = h('option', '', `${t.name} (${t.requests})`); o.value = t.name; $('target').append(o); }
     const saved = localStorage.getItem('px.target');
     const name = targets.some((t) => t.name === saved) ? saved : targets[0].name;
     $('target').value = name;
     await switchTarget(name);
-    poll();
-  } catch (e) { fail(e); $('empty').classList.remove('hidden'); $('empty').textContent = e.message; }
-})();
+    if (!polling) { polling = true; poll(); }
+  } catch (e) { fail(e); msg(e.message + ' Retrying…'); setTimeout(init, 3000); }
+}
+init();

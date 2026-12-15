@@ -13,10 +13,12 @@ import (
 
 const autostartHelp = `px autostart on|off|status
 
-Starts px and px ui at login and restarts them if they die: LaunchAgents on
-macOS (~/Library/LaunchAgents), systemd user units on Linux
-(~/.config/systemd/user). A clean px stop or px ui stop stays stopped until
-the next login. Runs the px binary that ran this command, with this PX_HOME.
+Starts px and px ui when you log in and restarts them if they die:
+LaunchAgents on macOS (~/Library/LaunchAgents), systemd user units on Linux
+(~/.config/systemd/user, plus loginctl enable-linger so they start at boot
+without a login). macOS can't run a LaunchAgent before login. A clean px stop
+or px ui stop stays stopped until the next login. Runs the px binary that ran
+this command, with this PX_HOME. It never stops a px that is already running.
 
   on       write the two services and load them (safe to repeat)
   off      unload and delete them
@@ -71,19 +73,28 @@ func plist(s service, exe, pxHome string) string {
 `, s.name, args, html.EscapeString(pxHome), html.EscapeString(filepath.Join(pxHome, s.log)), html.EscapeString(filepath.Join(pxHome, s.log)))
 }
 
+// sdq quotes a systemd value: % is a specifier, and in ExecStart so is $.
+func sdq(v string, dollar bool) string {
+	v = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(v)
+	if dollar {
+		v = strings.ReplaceAll(v, "$", "$$")
+	}
+	return `"` + v + `"`
+}
+
 func unit(s service, exe, pxHome string) string {
 	return fmt.Sprintf(`[Unit]
 Description=%s
 
 [Service]
-Environment=PX_HOME=%s
-ExecStart=%q %s
+Environment=%s
+ExecStart=%s %s
 Restart=on-failure
 RestartSec=10
 
 [Install]
 WantedBy=default.target
-`, s.name, pxHome, exe, strings.Join(s.args, " "))
+`, s.name, sdq("PX_HOME="+pxHome, false), sdq(exe, true), strings.Join(s.args, " "))
 }
 
 func setupAutostart(fs *flag.FlagSet) func([]string) error {
@@ -123,6 +134,9 @@ func autostart(cmd string) error {
 		}
 		switch cmd {
 		case "on":
+			if (s.name == "px" && lockedPid(daemonPid)) || (s.name == "px-ui" && lockedPid(uiPid)) {
+				note("%s already runs outside the service: the service takes over once it stops (retries every 10s)", s.name)
+			}
 			body := unit(s, exe, home())
 			if darwin {
 				body = plist(s, exe, home())
@@ -144,6 +158,11 @@ func autostart(cmd string) error {
 				return err
 			}
 			stdout.printf("on: %s (%s)\n", s.name, path)
+			if cmd == "on" && !darwin && s.name == services[len(services)-1].name {
+				if u := os.Getenv("USER"); sh("loginctl", "enable-linger", u) != nil {
+					note("could not enable linger: run `loginctl enable-linger %s` to start at boot without a login", u)
+				}
+			}
 		case "off":
 			if darwin {
 				sh("launchctl", "bootout", domain+"/dev."+s.name)
@@ -166,3 +185,5 @@ func autostart(cmd string) error {
 	}
 	return nil
 }
+
+func lockedPid(f func() (int, bool)) bool { _, ok := f(); return ok }

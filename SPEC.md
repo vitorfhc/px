@@ -195,7 +195,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **Commands**
 
-`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login and restart them on failure, not after a clean stop.
+`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`, with a token (in `ui.json`, 0600) in a cookie set by the `?token=` link `px ui` prints. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login (Linux: at boot, with linger) and restart them on failure, not after a clean stop.
 
 | Command | Does |
 |---|---|
