@@ -227,6 +227,22 @@ in a px profile, since both set Chrome's proxy. A changed target or label
 applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, because
 Chrome caches proxy credentials.
 
+## The web page
+
+`px ui --open` starts a read-only page on `http://127.0.0.1:8091` (detached
+like `px start`; `px ui stop` ends it). It lists requests newest first,
+filters by search, host and status class, and shows headers and bodies with
+syntax highlighting, WebSocket frames, and Copy as cURL. It updates every
+second: new rows slide in at the top, and when you have scrolled down or
+selected a request, nothing moves and a "N new requests" pill offers the jump.
+Keys: `j`/`k` move, `1`/`2` switch request and response, `/` searches, `g` goes
+to the top. It reads the stores directly, so it works with px stopped, sends
+nothing and changes nothing. It loads Tailwind from a CDN, so it needs network.
+
+`px autostart on` starts px and the page at login and restarts them if they
+die: LaunchAgents on macOS, `systemd --user` units on Linux. A clean `px stop`
+stays stopped until the next login; `px autostart off` removes both.
+
 ## The agent skill
 
 `skills/px/SKILL.md` teaches an agent px's workflows: reading one part of a
@@ -261,7 +277,7 @@ its path and two ways to trust it, without running either:
 ## Day to day
 
 - After a reboot or `px stop`, pages in px profiles fail with a proxy error
-  until `px start`. `px ps` lists the targets and their store sizes.
+  until `px start` (or `px autostart on`, once). `px ps` lists the targets and their store sizes.
 - Free space: `px ps` shows store sizes; `px stop`,
   `px prune -t NAME --before 7d`, then `px start`. Stopping px pauses every
   target.

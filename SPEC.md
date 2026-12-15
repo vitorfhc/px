@@ -2,7 +2,7 @@
 
 px is a small, fast, self-contained HTTP(S) proxy and CLI for AI agents doing security testing. It forwards traffic without breaking streams (SSE, chunked bodies, HTTP/2, WebSockets) and without changing it. It records everything in a store per target and answers history queries with regex filters, in output short enough for an agent's context. It also mirrors the JS and HTML it sees into a formatted, git-versioned folder.
 
-It replaces Caido and Burp for agents. It does not intercept, has no UI, and depends on no other tool. Agents use the CLI; a person uses the same CLI and the Chrome extension. Chrome is the main traffic source, and agents add curl and other programs.
+It replaces Caido and Burp for agents. It does not intercept, has no UI in the proxy (`px ui` is a separate read-only viewer), and depends on no other tool. Agents use the CLI; a person uses the same CLI and the Chrome extension. Chrome is the main traffic source, and agents add curl and other programs.
 
 ## Built for agents: small output
 
@@ -194,6 +194,8 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - `ls --json` prints the ls columns, without headers, one object per line.
 
 **Commands**
+
+`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login and restart them on failure, not after a clean stop.
 
 | Command | Does |
 |---|---|
@@ -412,7 +414,7 @@ Build with `CGO_ENABLED=0` into a single binary. Anything else needs the user's 
 
 ## Out of scope
 
-- Intercept or edit, match & replace, send/replay, any web UI
+- Intercept or edit, match & replace, send/replay, any web UI that writes or sends (`px ui` only reads)
 - HTTP/3 or QUIC; h2 extended CONNECT WebSockets; request trailers on h2
 - Source maps (fetching or unpacking)
 - A stored load graph, and any guessing of a file's page

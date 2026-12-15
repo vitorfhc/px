@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>px</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config = { darkMode: 'media' }</script>
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="h-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] text-[13px] antialiased">
+
+<header class="flex items-center gap-2 px-3 h-12 shrink-0 border-b border-[var(--line)] bg-[var(--panel)]">
+  <span class="font-semibold tracking-tight text-[15px] mr-1">px</span>
+  <select id="target" aria-label="Target" class="ctl"></select>
+  <input id="q" type="search" placeholder="Search host, path, method, label   ( / )" aria-label="Search" class="ctl flex-1 min-w-0 max-w-md">
+  <select id="host" aria-label="Host" class="ctl max-w-[11rem]"><option value="">All hosts</option></select>
+  <div id="status" class="flex gap-1" role="group" aria-label="Status"></div>
+  <span class="flex-1"></span>
+  <span id="count" class="text-[var(--dim)] tabular-nums"></span>
+  <button id="live" class="ctl flex items-center gap-1.5" aria-pressed="true" title="Live updates">
+    <span id="dot" class="w-2 h-2 rounded-full bg-[var(--ok)]"></span>Live
+  </button>
+</header>
+
+<main class="flex flex-1 min-h-0">
+  <section class="relative w-[clamp(340px,38%,540px)] shrink-0 border-r border-[var(--line)] flex flex-col min-h-0">
+    <button id="pill" class="hidden absolute left-1/2 -translate-x-1/2 top-3 z-10 rounded-full px-3 py-1 bg-[var(--accent)] text-white shadow-lg text-xs font-medium"></button>
+    <ol id="list" class="flex-1 overflow-y-auto" tabindex="0" aria-label="Requests"></ol>
+    <div id="empty" class="hidden p-8 text-center text-[var(--dim)]"></div>
+  </section>
+  <section id="detail" class="flex-1 min-w-0 flex flex-col min-h-0">
+    <div class="m-auto text-[var(--dim)] text-center p-8">
+      Select a request to read it.<br>
+      <span class="text-xs">j / k to move · 1 / 2 for request or response · / to search</span>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

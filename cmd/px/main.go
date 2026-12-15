@@ -52,6 +52,8 @@ func init() {
 		{"hosts", hostsHelp, setupHosts},
 		{"prune", pruneHelp, setupPrune},
 		{"static", staticHelp, setupStatic},
+		{"ui", uiHelp, setupUI},
+		{"autostart", autostartHelp, setupAutostart},
 		{"fmt", "px fmt js|html: formats stdin to stdout (the mirror runs it)\n", setupFmt},
 	}
 }
@@ -76,6 +78,8 @@ Commands (px CMD --help gives flags and examples):
   hosts    px hosts                         hosts by request count
   prune    px prune -t acme --before 7d     delete old traffic (px stopped)
   static   px static ls --path 'main'       the JS/HTML mirror; px static info FILE
+  ui       px ui --open                     read-only web page to browse traffic, live
+  autostart px autostart on                 start px and the UI at login, restarted if they die
 
 Target and label: every client sends them as its proxy credentials, the
 target as the username and the label as the password. Labels tell browsers,

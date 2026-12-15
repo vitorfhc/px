@@ -406,8 +406,8 @@ func TestHelp(t *testing.T) {
 		fs.String("t", "", "")
 		c.setup(fs)
 		fs.VisitAll(func(f *flag.Flag) {
-			// px start, serve and stop act on px itself, every target with it.
-			if f.Name == "t" && (c.name == "start" || c.name == "serve" || c.name == "stop") {
+			// px start, serve, stop, ui and autostart act on px itself, every target with it.
+			if f.Name == "t" && (c.name == "start" || c.name == "serve" || c.name == "stop" || c.name == "ui" || c.name == "autostart") {
 				return
 			}
 			if !strings.Contains(h, "-"+f.Name) {

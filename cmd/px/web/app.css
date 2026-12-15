@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f4f6f8; --panel: #ffffff; --raise: #eef1f5; --line: #dde2e9;
+  --fg: #1a1f27; --dim: #66707f; --accent: #3558e6; --sel: #e6ecfd;
+  --ok: #1f9d6b; --redir: #5b7aa6; --warn: #b7791f; --bad: #d23b3b;
+  --t-key: #2447c4; --t-str: #1b7a4b; --t-num: #a8530f; --t-lit: #8a3aa8; --t-pun: #8a93a1; --t-tag: #b02a5b; --t-com: #8a93a1;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1218; --panel: #151a22; --raise: #1c222c; --line: #262d39;
+    --fg: #dfe4ec; --dim: #8b95a5; --accent: #6b8cff; --sel: #1d2740;
+    --ok: #3ecf94; --redir: #7c9bc9; --warn: #e0a84a; --bad: #f06a6a;
+    --t-key: #8fa8ff; --t-str: #7fd6a4; --t-num: #f0a468; --t-lit: #c79bf0; --t-pun: #6d7787; --t-tag: #f07ea6; --t-com: #6d7787;
+  }
+}
+body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+.mono, pre, code { font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+.ctl { height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--raise); color: var(--fg); }
+.ctl:focus-visible, button:focus-visible, #list:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.chip { height: 28px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line); color: var(--dim); }
+.chip[aria-pressed=true] { background: var(--sel); color: var(--fg); border-color: var(--accent); }
+
+/* One row: a rail coloured by status class, a bar for how long it took. */
+.row { position: relative; display: block; padding: 7px 12px 7px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.row::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--rail, var(--line)); }
+.row:hover { background: var(--raise); }
+.row[aria-selected=true] { background: var(--sel); }
+.row .bar { height: 2px; margin-top: 5px; border-radius: 1px; background: var(--rail, var(--line)); opacity: .45; }
+.s2 { --rail: var(--ok); } .s3 { --rail: var(--redir); } .s4 { --rail: var(--warn); } .s5, .s0e { --rail: var(--bad); }
+.c2 { color: var(--ok); } .c3 { color: var(--redir); } .c4 { color: var(--warn); } .c5 { color: var(--bad); }
+.m { font-weight: 600; font-size: 11px; letter-spacing: .02em; }
+
+/* New rows: height opens, then a tint fades. Reduced motion skips both. */
+.fresh { animation: fresh 2.4s ease-out; }
+.enter { animation: enter .22s ease-out; }
+@keyframes fresh { from { background: color-mix(in srgb, var(--accent) 22%, transparent); } to { background: transparent; } }
+@keyframes enter { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .fresh, .enter { animation: none; } }
+
+.tok-k { color: var(--t-key); } .tok-s { color: var(--t-str); } .tok-n { color: var(--t-num); }
+.tok-l { color: var(--t-lit); } .tok-p { color: var(--t-pun); } .tok-t { color: var(--t-tag); } .tok-c { color: var(--t-com); font-style: italic; }
+.body { white-space: pre; tab-size: 2; line-height: 1.55; }
+.body.wrap { white-space: pre-wrap; word-break: break-all; }
+.tab[aria-selected=true] { border-bottom-color: var(--accent); color: var(--fg); }

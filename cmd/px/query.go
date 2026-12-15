@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,11 +61,18 @@ func (f *filters) any() bool {
 	return f.host+f.notHost+f.method+f.status+f.label+f.path+f.notPath+f.ct+f.req+f.resp+f.since+f.until != "" || f.sse || f.ws || f.pending
 }
 
-var fnCount atomic.Int64
+var (
+	fnCount atomic.Int64
+	fnNames sync.Map
+)
 
 // regexFunc registers a SQLite function with the compiled pattern captured.
 func regexFunc(re *regexp.Regexp) string {
+	if n, ok := fnNames.Load(re.String()); ok { // a long-running px ui repeats the same patterns
+		return n.(string)
+	}
 	name := fmt.Sprintf("px_re%d", fnCount.Add(1))
+	fnNames.Store(re.String(), name)
 	sqlite.MustRegisterDeterministicScalarFunction(name, -1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		for _, a := range args {
 			var s string
