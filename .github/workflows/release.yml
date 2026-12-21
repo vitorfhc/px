@@ -3,7 +3,8 @@
 # prefixes since the last release (fix: patch, feat: minor, feat!: major) and
 # updates CHANGELOG.md. Merging that PR tags vX.Y.Z and creates a draft
 # release; the build job attaches static binaries stamped with X.Y.Z and
-# checksums, then publishes it.
+# checksums, then publishes it. Every job runs on Ubuntu, never macOS: macOS
+# runners queued for 13-15 minutes and once dropped a run.
 name: release
 
 on:
@@ -17,7 +18,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -31,7 +32,7 @@ jobs:
       - run: go test -race ./...
 
       # TestEnvRoutesTools sends Python's requests through px; the runner's
-      # Homebrew python3 lacks it and refuses pip without the flag.
+      # system python3 lacks it and refuses pip without the flag.
       - run: python3 -m pip install --quiet --break-system-packages requests
 
       - run: go test -tags e2e -timeout 10m ./...
@@ -57,7 +58,6 @@ jobs:
   build:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
-    # Pure-Go cross-builds need no Mac, and Ubuntu runners rarely queue.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

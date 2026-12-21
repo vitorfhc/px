@@ -345,7 +345,7 @@ minor, and `feat!:` or a `BREAKING CHANGE:` footer the major. `docs:`,
 
 On each push to main, [`.github/workflows/release.yml`](.github/workflows/release.yml)
 runs `go vet ./...`, `go test -race ./...` and the e2e suite
-(`go test -tags e2e ./...`) on macOS, then release-please,
+(`go test -tags e2e ./...`) on Ubuntu, then release-please,
 which keeps one release PR open with the next version in `cmd/px/main.go` and
 `extension/manifest.json` and the changes in `CHANGELOG.md`. To release, merge
 that PR: release-please tags `vX.Y.Z`, and the workflow builds `CGO_ENABLED=0`
