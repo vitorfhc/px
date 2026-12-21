@@ -277,6 +277,24 @@ request, an AI chat's streamed reply, the request a click causes, replays with
 curl, and the mirror. Link it into your agent's skills folder, for Claude Code
 `ln -s "$PWD/skills/px" ~/.claude/skills/px`. Without it, `px --help` is enough.
 
+To install it with [`npx skills`](https://github.com/vercel-labs/skills)
+instead, which also keeps it current:
+
+```sh
+# This project only: writes into the project's agent skills folder
+npx skills add vitorfhc/px --skill px -p
+
+# Every project: -g installs into your home directory
+npx skills add vitorfhc/px --skill px -g
+
+# Pull newer versions of installed skills
+npx skills update -p       # project scope
+npx skills update -g       # global scope
+```
+
+Project installs are recorded in `skills-lock.json`, so commit it and
+teammates restore the same version with `npx skills install`.
+
 ## The mirror
 
 Each target gets the JS it sees, and the HTML a browser loads as a page,
