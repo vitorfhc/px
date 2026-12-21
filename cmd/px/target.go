@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // A target is one folder under ~/.px/targets: its store, body files and
@@ -155,6 +156,21 @@ type opening struct {
 	ready chan struct{}
 	tg    *target
 	err   error
+	retry time.Time // a failed open is tried again from then
+}
+
+// openRetry is how long a target that failed to open answers with that error
+// before px tries again, so a burst of requests doesn't reopen it each time.
+const openRetry = 3 * time.Second
+
+// stale reports a failed open that is due another try.
+func (o *opening) stale() bool {
+	select {
+	case <-o.ready:
+		return o.err != nil && time.Now().After(o.retry)
+	default:
+		return false
+	}
 }
 
 func newRegistry(noMirror bool) *registry {
@@ -173,7 +189,7 @@ func (rg *registry) get(name string) (*target, error) {
 		return nil, errors.New("px is stopping")
 	}
 	o := rg.open[name]
-	if o != nil {
+	if o != nil && !o.stale() {
 		rg.mu.Unlock()
 		<-o.ready
 		return o.tg, o.err
@@ -182,11 +198,12 @@ func (rg *registry) get(name string) (*target, error) {
 	rg.open[name] = o
 	rg.mu.Unlock()
 	o.tg, o.err = rg.openTarget(name)
-	if o.err != nil {
+	if errors.Is(o.err, errNoTarget) {
 		rg.mu.Lock()
 		delete(rg.open, name)
 		rg.mu.Unlock()
 	}
+	o.retry = time.Now().Add(openRetry)
 	close(o.ready)
 	return o.tg, o.err
 }

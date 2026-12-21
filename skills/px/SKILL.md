@@ -115,7 +115,7 @@ capture for the user and other agents: confirm with the user before stopping px
 or deleting, and `px start` again afterwards.
 
 ```sh
-px ls -t acme --limit 5000 | awk '{print $3}' | sort | uniq -c   # labels and counts
+px ls -t acme --limit 5000 --json | jq -r .label | sort | uniq -c  # labels and counts
 px stop && px prune -t acme --label 'a|b' --dry-run             # counts only
 px prune -t acme --label 'a|b' && px start
 ```

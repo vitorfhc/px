@@ -35,7 +35,7 @@ func decode(r io.Reader, cenc string) (io.Reader, string, error) {
 		case "gzip", "x-gzip":
 			zr, err := gzip.NewReader(r)
 			if err != nil {
-				return nil, "", fmt.Errorf("gzip: %v", err)
+				return nil, "", fmt.Errorf("gzip: %w", err)
 			}
 			r = zr
 		case "deflate":
@@ -43,7 +43,7 @@ func decode(r io.Reader, cenc string) (io.Reader, string, error) {
 			if h, err := br.Peek(2); err == nil && h[0]&0x0f == 8 && (uint16(h[0])<<8|uint16(h[1]))%31 == 0 {
 				zr, err := zlib.NewReader(br)
 				if err != nil {
-					return nil, "", fmt.Errorf("deflate: %v", err)
+					return nil, "", fmt.Errorf("deflate: %w", err)
 				}
 				r = zr
 			} else {
@@ -54,7 +54,7 @@ func decode(r io.Reader, cenc string) (io.Reader, string, error) {
 		case "zstd":
 			d, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
 			if err != nil {
-				return nil, "", fmt.Errorf("zstd: %v", err)
+				return nil, "", fmt.Errorf("zstd: %w", err)
 			}
 			r = d.IOReadCloser()
 		default:
@@ -66,7 +66,9 @@ func decode(r io.Reader, cenc string) (io.Reader, string, error) {
 
 // openSide opens a side's wire bytes: the body store, or tmp/<id>.part while
 // the request still streams. A .part gone missing means the row just
-// finished, so the row is read again once.
+// finished, so the row is read again once. px stop records the rows in
+// flight as aborted and leaves their .part files to the next start, so an
+// aborted row without a stored body reads its .part too.
 func openSide(db *sql.DB, dir string, r *row, side int) (io.ReadCloser, bool, error) {
 	for try := 0; ; try++ {
 		hash, ext := r.respHash, ".part"
@@ -77,12 +79,15 @@ func openSide(db *sql.DB, dir string, r *row, side int) (io.ReadCloser, bool, er
 			rc, err := openBody(dir, hash)
 			return rc, false, err
 		}
-		if r.state != "pending" {
+		if r.state != "pending" && r.state != "aborted" {
 			return io.NopCloser(strings.NewReader("")), false, nil
 		}
 		f, err := os.Open(filepath.Join(dir, "tmp", strconv.FormatInt(r.id, 10)+ext))
 		if err == nil {
 			return f, true, nil
+		}
+		if r.state == "aborted" {
+			return io.NopCloser(strings.NewReader("")), false, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) || try > 0 {
 			return io.NopCloser(strings.NewReader("")), true, nil
@@ -92,6 +97,57 @@ func openSide(db *sql.DB, dir string, r *row, side int) (io.ReadCloser, bool, er
 			return nil, false, err
 		}
 		*r = *nr
+	}
+}
+
+// soFar starts the note for a body read from its .part file.
+func soFar(r *row) string {
+	if r.state == "pending" {
+		return fmt.Sprintf("request %d is still pending", r.id)
+	}
+	return fmt.Sprintf("request %d was %s before px stored its bodies", r.id, r.state)
+}
+
+// decodedBody reads a body with its Content-Encoding undone. A body that may
+// stop short (its row isn't done: still streaming, aborted or failed) ends
+// where its bytes do: the decoder's unexpected EOF reads as the end, and
+// early records it.
+type decodedBody struct {
+	r     io.Reader
+	cut   bool
+	early bool
+}
+
+func (d *decodedBody) Read(p []byte) (int, error) {
+	n, err := d.r.Read(p)
+	if d.cut && errors.Is(err, io.ErrUnexpectedEOF) {
+		d.early, err = true, io.EOF
+	}
+	return n, err
+}
+
+// openDecoded undoes cenc on a side's wire bytes. An empty body needs no
+// decoding, whatever its Content-Encoding says (a HEAD, a 204).
+func openDecoded(rc io.Reader, cenc string, r *row) (*decodedBody, error) {
+	br := bufio.NewReader(rc)
+	if _, err := br.Peek(1); err == io.EOF {
+		return &decodedBody{r: br}, nil
+	}
+	cut := r.state != "done"
+	dec, _, err := decode(br, cenc)
+	if err != nil {
+		if cut && errors.Is(err, io.ErrUnexpectedEOF) {
+			return &decodedBody{r: strings.NewReader(""), early: true}, nil
+		}
+		return nil, err
+	}
+	return &decodedBody{r: dec, cut: cut}, nil
+}
+
+// earlyNote says a stored body stopped mid-stream, unless soFar said it.
+func earlyNote(d *decodedBody, r *row, partial bool, cenc string) {
+	if d != nil && d.early && !partial {
+		note("request %d was %s, so its %s body stops mid-stream; what it decodes to is shown", r.id, r.state, cenc)
 	}
 }
 
@@ -160,7 +216,7 @@ func renderBody(db *sql.DB, dir string, r *row, side, max int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer rc.Close()
+	defer func() { rc.Close() }()
 	cenc, ct, n, hash := r.cenc, r.ctype, r.respLen, r.respHash
 	flag := ""
 	if side == 0 {
@@ -168,22 +224,26 @@ func renderBody(db *sql.DB, dir string, r *row, side, max int) (string, error) {
 		cenc, ct, n, hash, flag = headerValue(raw, "Content-Encoding"), headerValue(raw, "Content-Type"), r.reqLen, r.reqHash, " --req"
 	}
 	if partial {
-		note("request %d is still %s; its body so far is shown", r.id, r.state)
+		note("%s; its body so far is shown", soFar(r))
 	}
 	var v bodyView
-	dec, _, derr := decode(rc, cenc)
+	dec, derr := openDecoded(rc, cenc, r)
 	if derr == nil {
 		v, derr = readView(dec, max)
 	}
 	if derr != nil {
 		note("body %s failed to decode (%v); showing the stored bytes", cenc, derr)
-		rc.Close()
-		if rc, _, err = openSide(db, dir, r, side); err != nil {
+		nrc, _, err := openSide(db, dir, r, side)
+		if err != nil {
 			return "", err
 		}
+		rc.Close()
+		rc = nrc
 		if v, err = readView(rc, max); err != nil {
 			return "", err
 		}
+	} else {
+		earlyNote(dec, r, partial, cenc)
 	}
 	if v.binary {
 		if ct == "" {
@@ -243,9 +303,11 @@ func setupShow(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		if isSet(fs, "max") {
+		// A --max under the budget asks for less, so the budget stays.
+		if isSet(fs, "max") && *max > stdout.budget {
 			stdout.budget = 0
 		}
+		stdout.maxHint = true
 		var hre *regexp.Regexp
 		if *header != "" {
 			if hre, err = compile("header", *header, `(?i)^(?:%s)$`); err != nil {
@@ -387,33 +449,86 @@ func setupBody(fs *flag.FlagSet) func([]string) error {
 		if *req {
 			side, cenc = 0, headerValue(getHeaders(db, id, 0), "Content-Encoding")
 		}
-		rc, partial, err := openSide(db, tg.dir, r, side)
+		return writeBody(os.Stdout, db, tg.dir, r, side, cenc, *raw)
+	}
+}
+
+// writeBody writes one side's body to out, decoded unless raw. A body that
+// fails to decode before anything reached out is written as stored instead;
+// one that fails later is an error, so decoded and stored bytes never mix.
+func writeBody(out io.Writer, db *sql.DB, dir string, r *row, side int, cenc string, raw bool) error {
+	rc, partial, err := openSide(db, dir, r, side)
+	if err != nil {
+		return err
+	}
+	defer func() { rc.Close() }()
+	if partial {
+		note("%s; its body so far follows", soFar(r))
+	}
+	cw := &writeCounter{w: out}
+	w := bufio.NewWriterSize(cw, 64<<10)
+	stored := func(derr error) error {
+		note("body failed to decode (%v); writing the stored bytes", derr)
+		nrc, _, err := openSide(db, dir, r, side)
 		if err != nil {
 			return err
 		}
-		defer rc.Close()
-		if partial {
-			note("request %d is still %s; its body so far follows", id, r.state)
-		}
-		var src io.Reader = rc
-		if !*raw {
-			d, _, err := decode(rc, cenc)
-			if err != nil {
-				note("body failed to decode (%v); writing the stored bytes", err)
-			} else {
-				src = d
-			}
-		}
-		w := bufio.NewWriterSize(os.Stdout, 64<<10)
-		_, err = io.Copy(w, src)
-		if ferr := w.Flush(); err == nil {
-			err = ferr
-		}
-		if err != nil {
-			return fmt.Errorf("body %d: %v", id, err)
-		}
-		return nil
+		rc.Close()
+		rc = nrc
+		_, err = io.Copy(w, rc)
+		return err
 	}
+	if raw {
+		_, err = io.Copy(w, rc)
+	} else if d, derr := openDecoded(rc, cenc, r); derr != nil {
+		err = stored(derr)
+	} else {
+		src := &errTrackingReader{r: d}
+		_, err = io.Copy(w, src)
+		switch {
+		case src.err == nil:
+			earlyNote(d, r, partial, cenc)
+		case cw.n == 0:
+			w.Reset(cw)
+			err = stored(src.err)
+		default:
+			w.Flush()
+			return fmt.Errorf("body %d: %v after %s decoded bytes; the stored bytes: px body %d --raw", r.id, src.err, comma(int(cw.n)), r.id)
+		}
+	}
+	if ferr := w.Flush(); err == nil {
+		err = ferr
+	}
+	if err != nil {
+		return fmt.Errorf("body %d: %v", r.id, err)
+	}
+	return nil
+}
+
+// errTrackingReader keeps the error a read failed with, to tell it from a
+// write's.
+type errTrackingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errTrackingReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+type writeCounter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *writeCounter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 type sseEvent struct {
@@ -421,13 +536,16 @@ type sseEvent struct {
 	event, id, data string
 }
 
-// parseSSE splits an event stream into events; a last event with no blank
-// line after it (still streaming) is kept.
+// parseSSE splits an event stream into the events EventSource dispatches: a
+// blank line ends a block, which is an event only if it had a data field. The
+// event type resets with each block; the last event id carries over to the
+// events after it. A last event with no blank line after it (still
+// streaming) is kept.
 func parseSSE(b string) []sseEvent {
 	var evs []sseEvent
 	var cur sseEvent
 	var data []string
-	has := false
+	lastID := ""
 	for pos := 0; pos < len(b); {
 		next := len(b)
 		line := b[pos:]
@@ -436,11 +554,11 @@ func parseSSE(b string) []sseEvent {
 		}
 		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
-			if has {
-				cur.data, cur.end = strings.Join(data, "\n"), next
+			if data != nil {
+				cur.data, cur.id, cur.end = strings.Join(data, "\n"), lastID, next
 				evs = append(evs, cur)
 			}
-			cur, data, has = sseEvent{}, nil, false
+			cur, data = sseEvent{}, nil
 		} else if line[0] != ':' {
 			field, value, _ := strings.Cut(line, ":")
 			value = strings.TrimPrefix(value, " ")
@@ -450,14 +568,15 @@ func parseSSE(b string) []sseEvent {
 			case "event":
 				cur.event = value
 			case "id":
-				cur.id = value
+				if !strings.Contains(value, "\x00") {
+					lastID = value
+				}
 			}
-			has = true
 		}
 		pos = next
 	}
-	if has {
-		cur.data, cur.end = strings.Join(data, "\n"), len(b)
+	if data != nil {
+		cur.data, cur.id, cur.end = strings.Join(data, "\n"), lastID, len(b)
 		evs = append(evs, cur)
 	}
 	return evs
@@ -473,17 +592,18 @@ func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int, ma
 	}
 	defer rc.Close()
 	if partial {
-		note("request %d is still %s; the events so far are shown", r.id, r.state)
+		note("%s; the events so far are shown", soFar(r))
 	}
-	dec, _, err := decode(rc, r.cenc)
+	dec, err := openDecoded(rc, r.cenc, r)
 	if err != nil {
 		return fmt.Errorf("%v: px body %d --raw", err, r.id)
 	}
 	// A stream that decodes to more than 20 MB, a gzip bomb for one, is cut there.
 	b, err := io.ReadAll(io.LimitReader(dec, maxDecoded+1))
 	if err != nil {
-		return fmt.Errorf("body %d: %v", r.id, err)
+		return fmt.Errorf("body %d: %v: px body %d --raw", r.id, err, r.id)
 	}
+	earlyNote(dec, r, partial, r.cenc)
 	if len(b) > maxDecoded {
 		b = b[:maxDecoded]
 		note("only the events in the first 20 MB are shown; all of them: px body %d", r.id)

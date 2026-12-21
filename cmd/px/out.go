@@ -20,7 +20,10 @@ type output struct {
 	n      int    // characters written
 	more   int    // characters dropped
 	line   []byte // the partial line
-	hint   string // the flag that gets the rest; default --max TOTAL
+	hint   string // the flag that gets the rest
+	// The command has --max: with no hint, the rest is --max TOTAL. A command
+	// with neither has no way to more, so its note names none.
+	maxHint bool
 }
 
 var stdout = &output{w: bufio.NewWriter(os.Stdout), budget: budget}
@@ -62,10 +65,14 @@ func (o *output) close() {
 	o.w.Flush()
 	if o.more > 0 {
 		hint := o.hint
-		if hint == "" {
+		if hint == "" && o.maxHint {
 			hint = "--max " + strconv.Itoa(o.n+o.more)
 		}
-		note("output cut at %s chars, %s more: rerun with %s", comma(o.n), comma(o.more), hint)
+		if hint == "" {
+			note("output cut at %s chars, %s more", comma(o.n), comma(o.more))
+		} else {
+			note("output cut at %s chars, %s more: rerun with %s", comma(o.n), comma(o.more), hint)
+		}
 		o.more = 0
 	}
 }

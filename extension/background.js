@@ -70,12 +70,14 @@ chrome.alarms.onAlarm.addListener(apply);
 apply();
 
 // With fallback, a request px couldn't take checks px again, and a page load
-// that failed that way reloads, directly once px is found down. While direct,
-// each page load checks whether px is back, and so does the alarm every 30 s.
+// that failed that way loads again, directly once px is found down. While
+// direct, each page load checks whether px is back, and so does the alarm
+// every 30 s. The failed URL is loaded, not the tab reloaded: a reload would
+// load the page the tab last showed.
 chrome.webRequest.onErrorOccurred.addListener(async (d) => {
   if (d.error !== "net::ERR_PROXY_CONNECTION_FAILED" || !(await settings()).fallback) return;
   await apply();
-  if (direct && d.type === "main_frame" && d.method === "GET" && d.tabId >= 0) chrome.tabs.reload(d.tabId);
+  if (direct && d.type === "main_frame" && d.method === "GET" && d.tabId >= 0) chrome.tabs.update(d.tabId, { url: d.url });
 }, { urls: ["<all_urls>"] });
 chrome.webRequest.onBeforeRequest.addListener(() => { direct && apply(); }, { urls: ["<all_urls>"], types: ["main_frame"] });
 

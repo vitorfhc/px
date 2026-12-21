@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -61,20 +63,21 @@ func (f *filters) any() bool {
 	return f.host+f.notHost+f.method+f.status+f.label+f.path+f.notPath+f.ct+f.req+f.resp+f.since+f.until != "" || f.sse || f.ws || f.pending
 }
 
-var (
-	fnCount atomic.Int64
-	fnNames sync.Map
-)
-
-// regexFunc registers a SQLite function with the compiled pattern captured.
-func regexFunc(re *regexp.Regexp) string {
-	if n, ok := fnNames.Load(re.String()); ok { // a long-running px ui repeats the same patterns
-		return n.(string)
-	}
-	name := fmt.Sprintf("px_re%d", fnCount.Add(1))
-	fnNames.Store(re.String(), name)
-	sqlite.MustRegisterDeterministicScalarFunction(name, -1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		for _, a := range args {
+// px_re(pattern, value, ...) is 1 if the RE2 pattern matches any value. It
+// registers once, here, before any store opens: the driver reads its function
+// list unlocked whenever it opens a connection, so registering one while px ui
+// serves requests crashes it.
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("px_re", -1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if len(args) == 0 {
+			return nil, errors.New("px_re: no pattern")
+		}
+		p, _ := args[0].(string)
+		re, err := cachedRE(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range args[1:] {
 			var s string
 			switch v := a.(type) {
 			case string:
@@ -90,7 +93,30 @@ func regexFunc(re *regexp.Regexp) string {
 		}
 		return int64(0), nil
 	})
-	return name
+}
+
+// reCache holds compiled px_re patterns, read without a lock since px_re
+// runs once per row. It empties at about 256, so a long-running px ui that
+// sees many patterns stays small.
+var (
+	reCache  sync.Map // pattern → *regexp.Regexp
+	reCached atomic.Int64
+)
+
+func cachedRE(p string) (*regexp.Regexp, error) {
+	if re, ok := reCache.Load(p); ok {
+		return re.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(p)
+	if err != nil {
+		return nil, err
+	}
+	if reCached.Add(1) > 256 {
+		reCache.Clear()
+		reCached.Store(1)
+	}
+	reCache.Store(p, re)
+	return re, nil
 }
 
 func compile(flag, pattern, wrap string) (*regexp.Regexp, error) {
@@ -101,9 +127,10 @@ func compile(flag, pattern, wrap string) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-// where builds the SQL condition. It must run before the store is opened,
-// since SQLite functions apply to connections opened after they register.
-// hosts is filled in later by resolveHosts.
+// where builds the SQL condition. Its regexes go to px_re as bound
+// parameters; px_re registers in init, before any store opens, since SQLite
+// functions apply to connections opened after they register. hosts is filled
+// in later by resolveHosts, or matchHosts.
 type where struct {
 	conds             []string
 	args              []any
@@ -120,7 +147,8 @@ func (f *filters) build() (*where, error) {
 		if err != nil {
 			return err
 		}
-		w.conds = append(w.conds, fmt.Sprintf(expr, regexFunc(re)))
+		w.conds = append(w.conds, expr)
+		w.args = append(w.args, re.String())
 		return nil
 	}
 	var err error
@@ -135,12 +163,12 @@ func (f *filters) build() (*where, error) {
 		}
 	}
 	for _, e := range []error{
-		add("method", f.method, `(?i)^(?:%s)$`, "%s(method)"),
-		add("status", f.status, `^(?:%s)$`, "%s(status)"),
-		add("label", f.label, `^(?:%s)$`, "%s(label)"),
-		add("path", f.path, `%s`, "%s(path, path||'?'||query)"),
-		add("not-path", f.notPath, `%s`, "NOT %s(path, path||'?'||query)"),
-		add("ct", f.ct, `(?i)%s`, "%s(ctype)"),
+		add("method", f.method, `(?i)^(?:%s)$`, "px_re(?, method)"),
+		add("status", f.status, `^(?:%s)$`, "px_re(?, status)"),
+		add("label", f.label, `^(?:%s)$`, "px_re(?, label)"),
+		add("path", f.path, `%s`, "px_re(?, path, path||'?'||query)"),
+		add("not-path", f.notPath, `%s`, "NOT px_re(?, path, path||'?'||query)"),
+		add("ct", f.ct, `(?i)%s`, "px_re(?, ctype)"),
 	} {
 		if e != nil {
 			return nil, e
@@ -215,6 +243,20 @@ func (w *where) resolveHosts(db *sql.DB) error {
 	}
 	w.hostRE, w.notHostRE = nil, nil
 	return nil
+}
+
+// matchHosts checks the host regexes on each row instead, for --follow,
+// which must see hosts that first appear while it runs.
+func (w *where) matchHosts() {
+	if w.hostRE != nil {
+		w.conds = append(w.conds, "px_re(?, host)")
+		w.args = append(w.args, w.hostRE.String())
+	}
+	if w.notHostRE != nil {
+		w.conds = append(w.conds, "NOT px_re(?, host)")
+		w.args = append(w.args, w.notHostRE.String())
+	}
+	w.hostRE, w.notHostRE = nil, nil
 }
 
 func (w *where) sql() string {
@@ -303,12 +345,37 @@ func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cach
 	}
 	m := false
 	if rc, err := openBody(dir, hash); err == nil {
-		dec, _, _ := decode(rc, cenc)
-		m = re.MatchReader(bufio.NewReader(dec))
+		dec, _, err := decode(rc, cenc)
+		er := &errReader{r: dec}
+		if err == nil {
+			m = re.MatchReader(bufio.NewReader(er))
+		}
 		rc.Close()
+		// A body that doesn't decode is searched as stored, as px show shows it.
+		// It is opened again, since decode may have read part of it.
+		if err != nil || !m && er.err != nil {
+			if rc, err := openBody(dir, hash); err == nil {
+				m = re.MatchReader(bufio.NewReader(rc))
+				rc.Close()
+			}
+		}
 	}
 	cache[key] = m
 	return m
+}
+
+// errReader keeps the first read error, which MatchReader takes for the end.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+	return n, err
 }
 
 // headerValue returns the first value of name in serialized headers.
@@ -331,6 +398,7 @@ History, newest first; with --after-id, oldest first. One line per request:
 Flags:
   --limit N        rows (default 20)
   --before-id N    older than N;  --after-id N  newer than N, oldest first
+                   (both: the ids between them)
   --follow DUR     print rows as they finish, for up to DUR (or --limit rows)
   --json           one JSON object per line;  --ids  ids only
   -t NAME          target
@@ -338,7 +406,7 @@ Flags:
 Examples:
   px ls --host '.*\.acme\.com' --not-path 'metrics|\.png$'
   px ls --method 'POST' --status '5..' --since 10m
-  id=$(px ls --ids --limit 1); (ask for the click); px ls --after-id $id --follow 60s
+  id=$(px ls --ids --limit 1); (ask for the click); px ls --after-id ${id:-0} --follow 60s
 `
 
 func setupLs(fs *flag.FlagSet) func([]string) error {
@@ -354,6 +422,9 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		if len(args) > 0 {
 			return usage("px ls takes no arguments: px ls --help")
 		}
+		if *limit < 1 {
+			return usage("--limit %d: use 1 or more: px ls --limit 20", *limit)
+		}
 		if isSet(fs, "limit") {
 			stdout.budget = 0
 		}
@@ -361,6 +432,10 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		w, err := f.build()
 		if err != nil {
 			return err
+		}
+		if *after > 0 && *before > 0 { // the ids between them, oldest first
+			w.conds = append(w.conds, "id < ?")
+			w.args = append(w.args, *before)
 		}
 		tg, err := resolve()
 		if err != nil {
@@ -462,9 +537,7 @@ func clock(ms int64, now time.Time) string {
 
 // followRows prints matching rows as they reach a final state, polling seq.
 func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit int, dur time.Duration, p *lsPrinter) error {
-	if err := w.resolveHosts(db); err != nil {
-		return err
-	}
+	w.matchHosts()
 	deadline := time.Now().Add(dur)
 	var seq int64
 	if err := db.QueryRow("SELECT COALESCE(MAX(seq),0) FROM requests").Scan(&seq); err != nil {
@@ -547,6 +620,9 @@ func setupHosts(fs *flag.FlagSet) func([]string) error {
 	return func(args []string) error {
 		if len(args) > 0 {
 			return usage("px hosts takes no arguments: px hosts --help")
+		}
+		if *limit < 1 {
+			return usage("--limit %d: use 1 or more: px hosts --limit 20", *limit)
 		}
 		if isSet(fs, "limit") {
 			stdout.budget = 0

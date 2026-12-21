@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const staticHelp = `px static ls [--host RE] [--path RE] [--limit N]
@@ -44,6 +45,11 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 		if isSet(fs, "limit") {
 			stdout.budget = 0
 		}
+		n := 20
+		if *limit > 0 {
+			n = *limit
+		}
+		stdout.hint = "--limit " + strconv.Itoa(n)
 		tg, err := resolve()
 		if err != nil {
 			return err
@@ -57,18 +63,10 @@ func setupStatic(fs *flag.FlagSet) func([]string) error {
 			if len(args) > 1 {
 				return usage("px static ls takes no arguments: px static --help")
 			}
-			n := 20
-			if *limit > 0 {
-				n = *limit
-			}
 			return staticLs(db, tg, *host, *path, n)
 		}
 		if len(args) != 2 {
 			return usage("px static info FILE|URL")
-		}
-		n := 20
-		if *limit > 0 {
-			n = *limit
 		}
 		return staticInfo(db, tg, args[1], n)
 	}
@@ -170,6 +168,22 @@ func staticFile(db *sql.DB, tg *target, arg string) (path, u string, id int64, h
 	return "", "", 0, "", usage("%s is not a mirrored file: px static ls", arg)
 }
 
+// rawPath is the request path in a URL that row.url() built, as px stored
+// it: url.Parse would escape ^ | { } and non-ASCII bytes again.
+func rawPath(u string) string {
+	_, rest, _ := strings.Cut(u, "://")
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return "/"
+	}
+	p, _, _ := strings.Cut(rest[i:], "?")
+	return p
+}
+
+// urlMax cuts the url: line of px static info; px show prints the request
+// line whole.
+const urlMax = 2000
+
 // noQuery drops a URL's query and fragment.
 func noQuery(s string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
@@ -192,7 +206,11 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 		return err
 	}
 	note("mirror: %s", tg.mirrorDir())
-	stdout.printf("file: %s\nurl: %s\nrequest: %d  sha256 %s\n", path, u, id, hash)
+	shown := u
+	if total := utf8.RuneCountInString(u); total > urlMax {
+		shown = u[:runeOffset(u, urlMax)] + fmt.Sprintf("…+%s chars: px show %d --req --head --max %d", comma(total-urlMax), id, total)
+	}
+	stdout.printf("file: %s\nurl: %s\nrequest: %d  sha256 %s\n", path, shown, id, hash)
 
 	rows, err := db.Query("SELECT commit_hash, req_id, t_ms FROM static_versions WHERE path=? ORDER BY rowid DESC", path)
 	if err != nil {
@@ -219,7 +237,7 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 		port = map[string]int{"http": 80, "https": 443}[pu.Scheme]
 	}
 	rows, err = db.Query(`SELECT id, label FROM requests WHERE host=? AND port=? AND scheme=? AND path=? AND status BETWEEN 200 AND 299 ORDER BY id DESC`,
-		strings.ToLower(pu.Hostname()), port, pu.Scheme, pu.EscapedPath())
+		strings.ToLower(pu.Hostname()), port, pu.Scheme, rawPath(u))
 	if err != nil {
 		return err
 	}
@@ -248,13 +266,13 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 			from = "origin " + o
 		}
 		dest := headerValue(raw, "Sec-Fetch-Dest")
-		line := fmt.Sprintf("  %s  %s  %s", or(f.label, "-"), or(dest, "-"), from)
-		if !seen[line] {
-			seen[line] = true
-			by = append(by, line+fmt.Sprintf("  #%d", f.id))
+		key := fmt.Sprintf("%s  %s  %s", or(f.label, "-"), or(dest, "-"), from)
+		if !seen[key] {
+			seen[key] = true
+			by = append(by, fmt.Sprintf("  #%d  %s", f.id, key))
 		}
 	}
-	list("loaded by (label, Sec-Fetch-Dest, Referer; newest request)", by, limit)
+	cutAny := list("loaded by (newest request, label, Sec-Fetch-Dest, Referer)", by, limit)
 
 	// The mirrored files whose requests had this file's URL as Referer.
 	files := map[string]bool{}
@@ -303,26 +321,33 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 		}
 		if noQuery(headerValue(getHeaders(db, c.id, 0), "Referer")) == want {
 			loaded[c.path] = true
-			loads = append(loads, fmt.Sprintf("  %s  #%d", c.path, c.id))
+			loads = append(loads, fmt.Sprintf("  #%d  %s", c.id, c.path))
 		}
 	}
-	list("loads (mirrored files whose requests had this URL as Referer)", loads, limit)
+	if list("loads (mirrored files whose requests had this URL as Referer)", loads, limit) || cutAny {
+		note("lines ending in … were cut at 160 chars: px show ID --req --head shows request #ID")
+	}
 	return nil
 }
 
-func list(title string, lines []string, limit int) {
+// list prints a titled list of at most limit lines, each cut at 160 chars,
+// and reports whether it cut one.
+func list(title string, lines []string, limit int) bool {
 	stdout.printf("%s:\n", title)
 	if len(lines) == 0 {
 		stdout.printf("  none\n")
 	}
+	cutAny := false
 	for i, l := range lines {
 		if i == limit {
 			stdout.printf("  … %d more: --limit %d\n", len(lines)-limit, len(lines))
 			break
 		}
-		l, _ = cutLine(l, 160)
+		l, c := cutLine(l, 160)
+		cutAny = cutAny || c
 		stdout.printf("%s\n", l)
 	}
+	return cutAny
 }
 
 func or(s, def string) string {

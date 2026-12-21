@@ -23,6 +23,7 @@ import (
 
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/go-git/go-git/v5"
+	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"golang.org/x/net/html"
 )
@@ -61,9 +62,9 @@ type mirror struct {
 	done    chan struct{}
 	repo    *git.Repository
 
-	mu   sync.Mutex
-	cur  map[string]string // path -> body hash it holds
-	seen map[string]bool   // url + hash already processed
+	mu      sync.Mutex
+	cur     map[string]string // path -> body hash it holds
+	skipped map[string]bool   // url + hash of jobs skipped, so a repeat isn't decoded or logged again
 }
 
 const mirrorReadme = `# px mirror of target %s
@@ -87,40 +88,14 @@ func startMirror(tg *target, w *writer, db *sql.DB) (*mirror, error) {
 		return nil, err
 	}
 	m := &mirror{dir: dir, tgdir: tg.dir, w: w, exe: exe, changes: make(chan change, 1000),
-		stopc: make(chan struct{}), done: make(chan struct{}), cur: map[string]string{}, seen: map[string]bool{}}
-	m.repo, err = git.PlainOpen(dir)
-	isNew := errors.Is(err, git.ErrRepositoryNotExists)
-	if isNew {
-		m.repo, err = git.PlainInit(dir, false)
-	}
-	if err != nil {
-		return nil, err
-	}
-	// Written when the mirror is new, and again when px's own README changed,
-	// as for a mirror from before targets. A README px didn't write stays.
-	readme := fmt.Sprintf(mirrorReadme, tg.name, tg.name)
-	old, _ := os.ReadFile(filepath.Join(dir, "README.md"))
-	if isNew || string(old) != readme && bytes.HasPrefix(old, []byte("# px mirror of ")) {
-		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(readme), 0644); err != nil {
-			return nil, err
-		}
-		if _, err := m.commit(map[string]change{"README.md": {path: "README.md"}}); err != nil {
-			return nil, err
-		}
-	}
+		stopc: make(chan struct{}), done: make(chan struct{}), cur: map[string]string{}, skipped: map[string]bool{}}
 	if m.root, err = os.OpenRoot(dir); err != nil {
 		return nil, err
 	}
-	rows, err := db.Query("SELECT path, hash FROM static_files")
-	if err != nil {
+	if err := m.open(tg.name, db); err != nil || m.repo == nil {
+		m.root.Close()
 		return nil, err
 	}
-	for rows.Next() {
-		var p, h string
-		rows.Scan(&p, &h)
-		m.cur[p] = h
-	}
-	rows.Close()
 	n := max(1, runtime.NumCPU()/4)
 	for range n {
 		jobs := make(chan mirrorJob, 10000/n)
@@ -130,6 +105,85 @@ func startMirror(tg *target, w *writer, db *sql.DB) (*mirror, error) {
 	}
 	go m.committer()
 	return m, nil
+}
+
+// open opens the mirror's repo, or makes it, writes the README and loads
+// what the folder holds. It leaves m.repo nil, and the folder alone, when
+// the folder is a git repo px didn't make: a commit there would take
+// whatever its owner staged, under px's name.
+func (m *mirror) open(name string, db *sql.DB) error {
+	old, rerr := m.root.ReadFile("README.md")
+	ours := bytes.HasPrefix(old, []byte("# px mirror of "))
+	repo, err := git.PlainOpen(m.dir)
+	if err == nil && !ours && !pxRepo(repo) {
+		log.Printf("mirror: target %s: %s is a git repo px didn't make, so px leaves it alone and mirrors nothing: px target add %s --mirror ANOTHER_DIR", name, m.dir, name)
+		return nil
+	}
+	if errors.Is(err, git.ErrRepositoryNotExists) {
+		repo, err = git.PlainInit(m.dir, false)
+	}
+	if err != nil {
+		return err
+	}
+	m.repo = repo
+	if err := m.own(); err != nil {
+		return err
+	}
+	// Written when there is none, and again when px's own README changed,
+	// as for a mirror from before targets. A README px didn't write stays.
+	readme := fmt.Sprintf(mirrorReadme, name, name)
+	if errors.Is(rerr, os.ErrNotExist) || ours && string(old) != readme {
+		if err := m.root.WriteFile("README.md", []byte(readme), 0644); err != nil {
+			return err
+		}
+		if _, err := m.commit(map[string]change{"README.md": {path: "README.md"}}); err != nil {
+			return err
+		}
+	}
+	rows, err := db.Query("SELECT path, hash FROM static_files")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p, h string
+		rows.Scan(&p, &h)
+		// Only what this folder holds: after --mirror moves it, or once it
+		// is deleted, a file whose body comes again is written again.
+		if _, err := m.root.Lstat(filepath.FromSlash(p)); err == nil {
+			m.cur[p] = h
+		}
+	}
+	return nil
+}
+
+// pxRepo reports whether own marked the repo as px's.
+func pxRepo(r *git.Repository) bool {
+	cfg, err := r.Config()
+	return err == nil && cfg.Raw.HasSection("px") && cfg.Raw.Section("px").Option("mirror") == "true"
+}
+
+// own marks the repo as px's mirror and, except on Windows, lets go-git
+// add names only Windows reserves, such as aux.js or a host con.example.com:
+// go-git refuses them everywhere by default (core.protectNTFS).
+func (m *mirror) own() error {
+	cfg, err := m.repo.Config()
+	if err != nil {
+		return err
+	}
+	changed := false
+	if s := cfg.Raw.Section("px"); s.Option("mirror") != "true" {
+		s.SetOption("mirror", "true")
+		changed = true
+	}
+	if runtime.GOOS != "windows" && !cfg.Core.ProtectNTFS.IsSet() {
+		cfg.Core.ProtectNTFS = gitconfig.OptBoolFalse
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return m.repo.SetConfig(cfg)
 }
 
 // halt tells the workers to stop after the job in hand; stop waits for them.
@@ -184,26 +238,35 @@ func (m *mirror) skip(why string, j mirrorJob) {
 	m.w.count("mirror_skipped")
 }
 
+// skipJob skips a whole job and remembers it, so a repeat isn't decoded or
+// logged again.
+func (m *mirror) skipJob(why string, j mirrorJob) {
+	m.mu.Lock()
+	if len(m.skipped) >= 100000 { // URLs with cache-busting queries would grow it forever
+		m.skipped = map[string]bool{}
+	}
+	m.skipped[j.url+"\x00"+j.hash] = true
+	m.mu.Unlock()
+	m.skip(why, j)
+}
+
 func (m *mirror) process(j mirrorJob) {
 	path, ok := j.file, j.file != ""
 	m.mu.Lock()
-	key := j.url + "\x00" + j.hash
-	dup := m.seen[key] || ok && m.cur[path] == j.hash
-	if len(m.seen) >= 100000 { // it only saves work; URLs with cache-busting queries would grow it forever
-		m.seen = map[string]bool{}
-	}
-	m.seen[key] = true
+	// What the file holds decides, so a body back at an earlier version is
+	// written again.
+	dup := m.skipped[j.url+"\x00"+j.hash] || ok && m.cur[path] == j.hash
 	m.mu.Unlock()
 	if dup {
 		return
 	}
 	if !ok {
-		m.skip("unsafe path", j)
+		m.skipJob("unsafe path", j)
 		return
 	}
 	body, err := m.load(j)
 	if err != nil {
-		m.skip(err.Error(), j)
+		m.skipJob(err.Error(), j)
 		return
 	}
 	kind := "html"
@@ -211,7 +274,7 @@ func (m *mirror) process(j mirrorJob) {
 		kind = "js"
 	}
 	if err := m.write(path, m.format(kind, body)); err != nil {
-		m.skip(err.Error(), j)
+		m.skipJob(err.Error(), j)
 		return
 	}
 	files := map[string]string{path: j.hash} // file -> the body hash it now holds
@@ -350,11 +413,30 @@ func mirrorPath(host string, port int, rawPath string, js bool) (string, bool) {
 	segs[len(segs)-1] = last
 	segs = append([]string{folder.String()}, segs...)
 	for _, s := range segs {
-		if s == "." || s == ".." || strings.EqualFold(s, ".git") || strings.ContainsAny(s, "/\\\x00") || len(s) > 255 {
+		if s == "." || s == ".." || dotGit(s) || strings.ContainsAny(s, "/\\") || strings.ContainsFunc(s, isControl) || len(s) > 255 {
 			return "", false
 		}
 	}
 	return strings.Join(segs, "/"), true
+}
+
+func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
+
+// dotGit reports a segment git would take for .git, in any case: git~1
+// (its NTFS short name), either with trailing dots or spaces or an NTFS
+// stream (:x), or .git with code points HFS+ ignores.
+func dotGit(s string) bool {
+	s = strings.Map(func(r rune) rune {
+		if r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, s)
+	if i := strings.IndexByte(s, ':'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimRight(s, ". ")
+	return strings.EqualFold(s, ".git") || strings.EqualFold(s, "git~1")
 }
 
 // inlineScripts returns each inline <script> whose type is JS, in order.
@@ -449,12 +531,23 @@ func (m *mirror) commit(files map[string]change) (string, error) {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
+	added := paths[:0]
+	for _, p := range paths {
+		// A path go-git refuses is left out, so it can't keep the others out.
+		if err := wt.AddWithOptions(&git.AddOptions{Path: p, SkipStatus: true}); err != nil {
+			log.Printf("mirror commit: left out %q: %v", p, err)
+			m.w.count("mirror_skipped")
+			continue
+		}
+		added = append(added, p)
+	}
+	paths = added
+	if len(paths) == 0 {
+		return "", nil
+	}
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "px: %d files\n\n", len(paths))
 	for _, p := range paths {
-		if err := wt.AddWithOptions(&git.AddOptions{Path: p, SkipStatus: true}); err != nil {
-			return "", err
-		}
 		fmt.Fprintf(&msg, "%s #%d\n", p, files[p].id)
 	}
 	now := time.Now()
@@ -511,9 +604,20 @@ func setupFmt(fs *flag.FlagSet) func([]string) error {
 	}
 }
 
-var rawElements = map[string]bool{"script": true, "style": true, "pre": true, "textarea": true, "title": true}
+// rawElements go on one line with their content as it is: text the parser
+// keeps raw, and whitespace that matters (pre, textarea, title).
+var rawElements = map[string]bool{"script": true, "style": true, "pre": true, "textarea": true, "title": true,
+	"noscript": true, "iframe": true, "xmp": true, "noembed": true, "noframes": true, "plaintext": true}
+
+// rawText are the elements whose text the parser keeps raw, entities and markup included.
+var rawText = map[string]bool{"script": true, "style": true, "noscript": true, "iframe": true,
+	"xmp": true, "noembed": true, "noframes": true, "plaintext": true}
+
+// escapeText escapes only what text needs, so It's stays It's.
+var escapeText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace
 
 // indentHTML re-renders a parsed document one element per line, indented.
+// Text and comments keep what they say.
 func indentHTML(b *bytes.Buffer, n *html.Node, depth int) {
 	pad := strings.Repeat("  ", depth)
 	switch n.Type {
@@ -521,29 +625,69 @@ func indentHTML(b *bytes.Buffer, n *html.Node, depth int) {
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			indentHTML(b, c, depth)
 		}
-	case html.DoctypeNode, html.CommentNode:
+	case html.DoctypeNode:
 		b.WriteString(pad)
 		html.Render(b, n)
 		b.WriteString("\n")
+	case html.CommentNode:
+		b.WriteString(pad + "<!--" + n.Data + "-->\n")
 	case html.TextNode:
-		if t := strings.TrimSpace(n.Data); t != "" {
-			b.WriteString(pad + html.EscapeString(t) + "\n")
+		if t := strings.Trim(n.Data, " \t\n\f\r"); t != "" { // HTML's whitespace: a lone &nbsp; stays
+			b.WriteString(pad + escapeText(t) + "\n")
 		}
 	case html.ElementNode:
 		b.WriteString(pad)
 		if rawElements[n.Data] || n.FirstChild == nil {
-			html.Render(b, n)
+			renderAsIs(b, n)
 			b.WriteString("\n")
 			return
 		}
-		c := *n
-		c.FirstChild, c.LastChild = nil, nil
-		var open bytes.Buffer
-		html.Render(&open, &c)
-		b.WriteString(strings.TrimSuffix(open.String(), "</"+n.Data+">") + "\n")
+		b.WriteString(openTag(n) + "\n")
 		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
 			indentHTML(b, ch, depth+1)
 		}
 		b.WriteString(pad + "</" + n.Data + ">\n")
+	}
+}
+
+// openTag renders n's start tag.
+func openTag(n *html.Node) string {
+	c := *n
+	c.FirstChild, c.LastChild = nil, nil
+	var open bytes.Buffer
+	html.Render(&open, &c)
+	return strings.TrimSuffix(open.String(), "</"+n.Data+">")
+}
+
+// renderAsIs writes n with no layout added, its text and comments as
+// indentHTML writes them, and raw text verbatim.
+func renderAsIs(b *bytes.Buffer, n *html.Node) {
+	switch n.Type {
+	case html.TextNode:
+		if p := n.Parent; p != nil && p.Namespace == "" && rawText[p.Data] {
+			b.WriteString(n.Data)
+		} else {
+			b.WriteString(escapeText(n.Data))
+		}
+	case html.CommentNode:
+		b.WriteString("<!--" + n.Data + "-->")
+	case html.ElementNode:
+		if n.FirstChild == nil {
+			html.Render(b, n)
+			return
+		}
+		b.WriteString(openTag(n))
+		// The parser drops the newline right after <pre>, so a second one must stay.
+		if c := n.FirstChild; c.Type == html.TextNode && strings.HasPrefix(c.Data, "\n") && (n.Data == "pre" || n.Data == "listing" || n.Data == "textarea") {
+			b.WriteByte('\n')
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			renderAsIs(b, c)
+		}
+		if n.Data != "plaintext" { // nothing ends it
+			b.WriteString("</" + n.Data + ">")
+		}
+	default:
+		html.Render(b, n)
 	}
 }

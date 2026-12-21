@@ -18,15 +18,32 @@ import (
 	"time"
 )
 
-// home is PX_HOME, else ~/.px, created 0700 since it holds every cookie px sees.
-func home() string {
+// homeDir is PX_HOME, else ~/.px, made absolute: SQLite reads a relative
+// path's first folder as a URI authority, and launchd and systemd run px from
+// another folder. With no home folder it fails, never falling back to ".".
+func homeDir() (string, error) {
 	h := os.Getenv("PX_HOME")
 	if h == "" {
 		u, err := os.UserHomeDir()
 		if err != nil {
-			u = "."
+			return "", usage("can't find your home folder (%v): set HOME, or PX_HOME to px's folder", err)
 		}
 		h = filepath.Join(u, ".px")
+	}
+	abs, err := filepath.Abs(h)
+	if err != nil {
+		return "", usage("can't make px's folder %s absolute: %v", h, err)
+	}
+	return abs, nil
+}
+
+// home is homeDir, created 0700 since it holds every cookie px sees. Without
+// one px exits 2.
+func home() string {
+	h, err := homeDir()
+	if err != nil {
+		note("%v", err)
+		os.Exit(2)
 	}
 	os.MkdirAll(h, 0700)
 	return h
@@ -80,6 +97,27 @@ func lockPid(path string) (int, bool) {
 // daemonPid is the running daemon's pid.
 func daemonPid() (int, bool) { return lockPid(lockPath()) }
 
+// lockEx takes the lock on f, or fails if another process holds it. lockPid
+// and locked hold a shared lock for an instant to look (px ps and env once,
+// px start and stop every 50 ms while they wait): while only such a look is in
+// the way it tries again, for up to 200 ms. It fails at once on a holder, so
+// a serve that lost a race to start can't take over when the winner stops.
+func lockEx(f *os.File) error {
+	fd := int(f.Fd())
+	for i := 0; ; i++ {
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		// A shared lock is to be had only while nobody holds it exclusively.
+		if i == 9 || syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+			return err
+		}
+		syscall.Flock(fd, syscall.LOCK_UN)
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // locked reports whether a process holds the lock file at path.
 func locked(path string) bool {
 	f, err := os.Open(path)
@@ -122,6 +160,8 @@ func resolve() (*target, error) {
 
 // migrate moves the folders of the px that ran one daemon per instance
 // (~/.px/instances/NAME) to targets of the same name, traffic and mirror kept.
+// One it can't move stays, with the fix in px.log, and the others still move.
+// Files there, such as macOS's .DS_Store, are no instance.
 func migrate() error {
 	old := filepath.Join(home(), "instances")
 	entries, err := os.ReadDir(old)
@@ -132,7 +172,7 @@ func migrate() error {
 		return err
 	}
 	for _, e := range entries {
-		if lock := filepath.Join(old, e.Name(), "lock"); locked(lock) {
+		if lock := filepath.Join(old, e.Name(), "lock"); e.IsDir() && locked(lock) {
 			// An old px prune holds the lock with the file emptied.
 			if pid, _ := lockPid(lock); pid > 0 {
 				return usage("an old px instance %s is running (pid %d): kill %d, then px start", e.Name(), pid, pid)
@@ -140,15 +180,28 @@ func migrate() error {
 			return usage("an old px prune is working on instance %s: px start when it ends", e.Name())
 		}
 	}
+	left := false
 	for _, e := range entries {
 		src, name := filepath.Join(old, e.Name()), e.Name()
-		if !e.IsDir() || checkName(name) != nil {
+		if !e.IsDir() {
+			continue
+		}
+		if checkName(name) != nil {
 			log.Printf("migrate: left %s: rename it to 1-64 of [A-Za-z0-9._-], then px stop and px start", src)
+			left = true
 			continue
 		}
 		dst := targetDir(name)
 		if d := diskName(name); d != "" {
-			return usage("can't move %s: target %s exists", src, d)
+			exists := "target " + d + " exists"
+			if d != name {
+				exists += ", and names that differ only in case are one name"
+			}
+			free := filepath.Join(old, freeName(name, entries))
+			log.Printf("migrate: left %s: %s: to keep it as target %s, mv %s %s, then px stop and px start; or delete it",
+				src, exists, filepath.Base(free), shq(src), shq(free))
+			left = true
+			continue
 		}
 		var ic struct {
 			Mirror string `json:"mirror"`
@@ -172,8 +225,34 @@ func migrate() error {
 		os.Remove(filepath.Join(dst, "lock"))
 		log.Printf("migrate: instance %s is now target %s (%s)", name, name, dst)
 	}
-	os.Remove(old) // only once empty
+	if !left {
+		for _, e := range entries {
+			if !e.IsDir() {
+				os.Remove(filepath.Join(old, e.Name()))
+			}
+		}
+		os.Remove(old) // only once empty
+	}
 	return nil
+}
+
+// freeName is a target name for an instance whose name a target has: name-old,
+// name-old2 and so on, which no target or other instance has.
+func freeName(name string, instances []os.DirEntry) string {
+	for i := 1; ; i++ {
+		suffix := "-old"
+		if i > 1 {
+			suffix += strconv.Itoa(i)
+		}
+		n := name[:min(len(name), 64-len(suffix))] + suffix
+		taken := diskName(n) != ""
+		for _, e := range instances {
+			taken = taken || strings.EqualFold(e.Name(), n)
+		}
+		if !taken {
+			return n
+		}
+	}
 }
 
 const serveHelp = `px serve [--port N] [--no-mirror]
@@ -211,7 +290,7 @@ func serve(port int, noMirror bool) error {
 		return err
 	}
 	defer lf.Close() // also keeps the lock's file from being collected
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockEx(lf); err != nil {
 		if pid, ok := daemonPid(); ok {
 			return usage("px is already running (pid %d)", pid)
 		}
@@ -459,7 +538,7 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 			}
 			list = []*target{tg}
 		}
-		stdout.budget = 0
+		stdout.hint = "-t NAME for one target (ls " + shq(targetsDir()) + " names them all)"
 		if pid, ok := daemonPid(); ok {
 			stdout.printf("px running on 127.0.0.1:%d, pid %d\n", loadDaemon().Port, pid)
 		} else {
@@ -540,6 +619,10 @@ func setupEnv(fs *flag.FlagSet) func([]string) error {
 func env(args []string, label string) error {
 	if len(args) > 0 {
 		return usage("px env takes no arguments: px env -t acme --label me")
+	}
+	// Before home() can exit: the error must print "false" for eval.
+	if _, err := homeDir(); err != nil {
+		return err
 	}
 	picked := false
 	if label == "" {

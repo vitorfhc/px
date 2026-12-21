@@ -172,7 +172,9 @@ type writer struct {
 
 func newWriter(db *sql.DB) (*writer, error) {
 	w := &writer{db: db, flushc: make(chan chan struct{})}
-	if err := db.QueryRow("SELECT COALESCE(MAX(id),0), COALESCE(MAX(seq),0) FROM requests").Scan(&w.nextID, &w.seq); err != nil {
+	// px prune keeps the highest id and seq in meta, so neither is handed out twice.
+	if err := db.QueryRow(`SELECT max(COALESCE(MAX(id),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_id')),
+		max(COALESCE(MAX(seq),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')) FROM requests`).Scan(&w.nextID, &w.seq); err != nil {
 		return nil, err
 	}
 	w.nextID++
@@ -263,9 +265,12 @@ func (w *writer) count(key string) {
 	}, nil)
 }
 
+// loop commits until close's last flush.
 func (w *writer) loop() {
 	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
 	ckpt := time.NewTicker(30 * time.Second)
+	defer ckpt.Stop()
 	for {
 		select {
 		case <-tick.C:
@@ -279,6 +284,7 @@ func (w *writer) loop() {
 		case c := <-w.flushc:
 			w.commit()
 			close(c)
+			return
 		}
 	}
 }
@@ -308,11 +314,15 @@ func (w *writer) commit() {
 	}
 }
 
-// close writes what is queued and refuses later writes.
+// close writes what is queued, refuses later writes and ends the loop.
 func (w *writer) close() {
 	w.mu.Lock()
+	was := w.closed
 	w.closed = true
 	w.mu.Unlock()
+	if was {
+		return
+	}
 	c := make(chan struct{})
 	w.flushc <- c
 	<-c
@@ -483,7 +493,8 @@ func recoverStore(db *sql.DB, dir string) error {
 			return err
 		}
 	}
-	if _, err := db.Exec(`UPDATE requests SET state='aborted', seq=id+(SELECT COALESCE(MAX(seq),0) FROM requests) WHERE state='pending'`); err != nil {
+	if _, err := db.Exec(`UPDATE requests SET state='aborted', seq=id+max((SELECT COALESCE(MAX(seq),0) FROM requests),
+		(SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')) WHERE state='pending'`); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(tmp); err != nil {

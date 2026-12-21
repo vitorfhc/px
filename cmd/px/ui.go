@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 //go:embed web
@@ -36,6 +37,10 @@ A read-only web page to browse requests and responses: list, filters, headers,
 highlighted bodies, and a live tail. px ui runs detached (log: ~/.px/ui.log)
 like px start, and prints its address. It reads the stores directly, so it
 works with px stopped, and it never writes or sends anything.
+
+The address it prints carries a token (kept in ~/.px/ui.json, mode 0600). The
+page keeps it in the browser's local storage for that address only and sends
+it with each request, so open that link once per browser profile.
 
   px ui          start it, or print the address if it runs
   px ui serve    run in the foreground (launchd, systemd, tmux)
@@ -57,6 +62,9 @@ func uiCfgPath() string  { return filepath.Join(home(), "ui.json") }
 type uiCfg struct {
 	Port  int    `json:"port"`
 	Token string `json:"token,omitempty"` // the page needs it: ui.json is 0600, the API holds every cookie px saw
+	// "header" once the token goes only in a header. Earlier tokens sat in a
+	// cookie, which the browser sent to every port on 127.0.0.1.
+	Auth string `json:"auth,omitempty"`
 }
 
 func loadUI() uiCfg {
@@ -200,10 +208,12 @@ func serveUI(port int) error {
 	}
 	port = ln.Addr().(*net.TCPAddr).Port
 	cfg := loadUI()
-	if cfg.Token == "" { // kept across restarts so the browser's cookie stays valid
+	// Kept across restarts so the page's stored token stays valid, and replaced
+	// once if it may have gone out in a cookie.
+	if cfg.Token == "" || cfg.Auth != "header" {
 		t := make([]byte, 16)
 		rand.Read(t)
-		cfg.Token = hex.EncodeToString(t)
+		cfg.Token, cfg.Auth = hex.EncodeToString(t), "header"
 	}
 	cfg.Port = port
 	b, _ := json.Marshal(cfg)
@@ -254,7 +264,12 @@ func (u *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
-	if r.URL.Path != "/api/ping" && !u.authed(w, r) {
+	if _, err := r.Cookie("px_ui"); err == nil { // the old token cookie: drop it
+		http.SetCookie(w, &http.Cookie{Name: "px_ui", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
+	// The page's files hold no data, so only the API needs the token.
+	if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/ping" && !u.authed(r) {
+		http.Error(w, "px ui: no valid token: open the link that px ui prints (px ui --open)", http.StatusUnauthorized)
 		return
 	}
 	switch {
@@ -276,23 +291,13 @@ func (u *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authed checks the token cookie. A ?token= link sets the cookie and
-// redirects without it, so the token stays out of history and Referer.
-func (u *uiServer) authed(w http.ResponseWriter, r *http.Request) bool {
-	eq := func(a string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(u.token)) == 1 }
-	if c, err := r.Cookie("px_ui"); err == nil && eq(c.Value) {
-		return true
-	}
-	if t := r.URL.Query().Get("token"); eq(t) {
-		http.SetCookie(w, &http.Cookie{Name: "px_ui", Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600})
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			http.Redirect(w, r, r.URL.Path, http.StatusFound)
-			return false
-		}
-		return true
-	}
-	http.Error(w, "px ui: open the page with the link that px ui prints (px ui --open)", http.StatusUnauthorized)
-	return false
+// authed checks the token in "Authorization: Bearer TOKEN". The page takes it
+// from the ?token= link into localStorage, which only this port's origin
+// reads. Not a cookie: cookies ignore the port, so every server on 127.0.0.1
+// the browser visits would get it.
+func (u *uiServer) authed(r *http.Request) bool {
+	t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && subtle.ConstantTimeCompare([]byte(t), []byte(u.token)) == 1
 }
 
 func (u *uiServer) json(w http.ResponseWriter, v any) {
@@ -411,6 +416,18 @@ func (u *uiServer) list(w http.ResponseWriter, r *http.Request) {
 	// Read the newest id first: rows landing during the scan are then picked up by the next poll.
 	var maxID int64
 	db.QueryRow("SELECT COALESCE(MAX(id),0) FROM requests").Scan(&maxID)
+	// In-flight requests have no status yet, so a status filter skips them; the page
+	// watches these ids and asks for them again until they finish. They are read
+	// before the scan: a row only goes from pending to final, so each one is then
+	// either watched or already final when the scan reads it.
+	lo, hi := int64(0), maxID
+	if asc {
+		lo = after
+	} else if before > 0 {
+		hi = min(hi, before-1)
+	}
+	pend := pendingIDs(db, lo, hi)
+	testHookUIRead()
 	out := []uiRow{}
 	err = scan(db, tg.dir, f, w2, asc, bound, limit, func(x *row) bool {
 		out = append(out, toUIRow(x))
@@ -425,27 +442,40 @@ func (u *uiServer) list(w http.ResponseWriter, r *http.Request) {
 			out[i], out[j] = out[j], out[i]
 		}
 	}
-	// In-flight requests have no status yet, so a status filter skips them; the page
-	// watches these ids and asks for them again until they finish.
-	lo := after
-	if !asc {
-		lo = max(0, maxID-5000)
-	}
+	more := len(out) == limit
 	seen := map[int64]bool{}
 	for _, x := range out {
 		seen[x.ID] = true
 	}
 	pending := []int64{}
-	if rows, err := db.Query("SELECT id FROM requests WHERE state='pending' AND id > ? ORDER BY id DESC LIMIT 200", lo); err == nil {
-		for rows.Next() {
-			var id int64
-			if rows.Scan(&id) == nil && !seen[id] {
-				pending = append(pending, id)
-			}
+	for _, id := range pend {
+		// Newest first with more to come: rows below the page come with the next page.
+		if !seen[id] && (asc || !more || id > out[len(out)-1].ID) {
+			pending = append(pending, id)
 		}
-		rows.Close()
 	}
-	u.json(w, map[string]any{"rows": out, "more": len(out) == limit, "max_id": maxID, "pending": pending})
+	u.json(w, map[string]any{"rows": out, "more": more, "max_id": maxID, "pending": pending})
+}
+
+// testHookUIRead runs between the pending query and the rows it guards.
+var testHookUIRead = func() {}
+
+// pendingIDs lists the in-flight rows with lo < id <= hi, newest first. seq
+// stays 0 until a row is final, so its index finds them without a scan.
+func pendingIDs(db *sql.DB, lo, hi int64) []int64 {
+	ids := []int64{}
+	rows, err := db.Query("SELECT id FROM requests WHERE seq=0 AND state='pending' AND id > ? AND id <= ? ORDER BY id DESC LIMIT 1000", lo, hi)
+	if err != nil {
+		return ids
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // byIDs returns the listed rows that match the filters, and which of them are still pending.
@@ -466,34 +496,39 @@ func (u *uiServer) byIDs(w http.ResponseWriter, db *sql.DB, w2 *where, ids strin
 	}
 	out, pending := []uiRow{}, []int64{}
 	if n > 0 {
-		rows, err := db.Query("SELECT "+rowCols+" FROM requests WHERE ("+w2.sql()+") AND id IN ("+strings.Join(ph, ",")+")", args...)
+		// Pending rows first, matching or not, as in list: a row that finishes
+		// between the two reads is then final for the second.
+		var pend []int64
+		rows, err := db.Query("SELECT id FROM requests WHERE state='pending' AND id IN ("+strings.Join(ph, ",")+")", args[len(w2.args):]...)
 		if err != nil {
 			u.failErr(w, err)
 			return
 		}
 		for rows.Next() {
-			if x, err := scanRow(rows); err == nil {
-				out = append(out, toUIRow(x))
-				if x.state == "pending" {
-					pending = append(pending, x.id)
-				}
+			var id int64
+			if rows.Scan(&id) == nil {
+				pend = append(pend, id)
 			}
 		}
 		rows.Close()
-		// A pending row that doesn't match yet still has to be watched.
-		rows, err = db.Query("SELECT id FROM requests WHERE state='pending' AND id IN ("+strings.Join(ph, ",")+")", args[len(w2.args):]...)
-		if err == nil {
-			have := map[int64]bool{}
-			for _, id := range pending {
-				have[id] = true
+		testHookUIRead()
+		rows, err = db.Query("SELECT "+rowCols+" FROM requests WHERE ("+w2.sql()+") AND id IN ("+strings.Join(ph, ",")+")", args...)
+		if err != nil {
+			u.failErr(w, err)
+			return
+		}
+		done := map[int64]bool{}
+		for rows.Next() {
+			if x, err := scanRow(rows); err == nil {
+				out = append(out, toUIRow(x))
+				done[x.id] = x.state != "pending"
 			}
-			for rows.Next() {
-				var id int64
-				if rows.Scan(&id) == nil && !have[id] {
-					pending = append(pending, id)
-				}
+		}
+		rows.Close()
+		for _, id := range pend {
+			if !done[id] {
+				pending = append(pending, id)
 			}
-			rows.Close()
 		}
 	}
 	u.json(w, map[string]any{"rows": out, "pending": pending})
@@ -565,12 +600,13 @@ func (u *uiServer) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	reqH, respH := getHeaders(db, id, 0), getHeaders(db, id, 1)
 	type frame struct {
-		N    int64  `json:"n"`
-		Dir  string `json:"dir"`
-		T    int64  `json:"t_ms"`
-		Op   string `json:"op"`
-		Len  int64  `json:"len"`
-		Text string `json:"text"`
+		N         int64  `json:"n"`
+		Dir       string `json:"dir"`
+		T         int64  `json:"t_ms"`
+		Op        string `json:"op"`
+		Len       int64  `json:"len"`
+		Text      string `json:"text"`
+		Truncated bool   `json:"truncated,omitempty"`
 	}
 	out := map[string]any{
 		"row":        toUIRow(x),
@@ -581,23 +617,33 @@ func (u *uiServer) detail(w http.ResponseWriter, r *http.Request) {
 		"ttfb_ms":    x.ttfb,
 		"resp_bytes": x.respLen,
 	}
+	out["curl"] = uiCurl(db, tg, x)
 	switch x.kind {
 	case "ws":
 		frames := []frame{}
-		rows, err := db.Query("SELECT n, dir, t_ms, opcode, len, payload FROM ws_frames WHERE id=? ORDER BY n LIMIT 500", id)
+		rows, err := db.Query("SELECT n, dir, t_ms, opcode, len, payload, hash FROM ws_frames WHERE id=? ORDER BY n LIMIT 500", id)
 		if err == nil {
 			for rows.Next() {
 				var f frame
 				var d, op int
 				var p []byte
-				if rows.Scan(&f.N, &d, &f.T, &op, &f.Len, &p) == nil {
+				var hash string
+				if rows.Scan(&f.N, &d, &f.T, &op, &f.Len, &p, &hash) == nil {
 					f.Dir = map[int]string{0: "sent", 1: "received"}[d]
 					f.Op = opNames[op]
-					if len(p) > 4096 {
-						p = p[:4096]
+					if hash != "" { // over 4 KB: in the body store
+						p = uiFramePayload(tg.dir, hash)
+					}
+					cut := len(p) > uiFrameMax
+					if cut {
+						k := uiFrameMax
+						for k > uiFrameMax-utf8.UTFMax && !utf8.RuneStart(p[k]) {
+							k-- // cut before a rune, not inside it
+						}
+						p = p[:k]
 					}
 					if isText(p) {
-						f.Text = string(p)
+						f.Text, f.Truncated = string(p), cut
 					}
 					frames = append(frames, f)
 				}
@@ -609,6 +655,21 @@ func (u *uiServer) detail(w http.ResponseWriter, r *http.Request) {
 		out["resp"] = map[string]any{"headers": respH, "body": uiReadBody(db, tg.dir, x, 1, x.cenc)}
 	}
 	u.json(w, out)
+}
+
+// uiFrameMax is how much of a frame's payload the page shows.
+const uiFrameMax = 4096
+
+// uiFramePayload reads the start of a payload from the body store: enough to
+// show uiFrameMax bytes and tell that there is more.
+func uiFramePayload(dir, hash string) []byte {
+	rc, err := openBody(dir, hash)
+	if err != nil {
+		return nil
+	}
+	defer rc.Close()
+	b, _ := io.ReadAll(io.LimitReader(rc, uiFrameMax+utf8.UTFMax))
+	return b
 }
 
 func (u *uiServer) hosts(w http.ResponseWriter, r *http.Request) {

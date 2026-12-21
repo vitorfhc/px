@@ -8,12 +8,28 @@ const h = (tag, cls, ...kids) => {
   for (const k of kids) if (k != null) e.append(k);
   return e;
 };
+// The link px ui prints carries the token. The page moves it from the address
+// into localStorage, which only this origin (this port) reads, and sends it in
+// a header. Not a cookie: cookies ignore the port, so every server on
+// 127.0.0.1 would get it.
+{
+  const u = new URL(location.href);
+  if (u.searchParams.has('token')) {
+    localStorage.setItem('px.token', u.searchParams.get('token'));
+    u.searchParams.delete('token');
+    history.replaceState(null, '', u.pathname + u.search + u.hash);
+  }
+}
 const api = async (path, params) => {
   const u = new URL('/api/' + path, location.origin);
   for (const [k, v] of Object.entries(params || {})) if (v !== '' && v != null) u.searchParams.set(k, v);
-  const r = await fetch(u);
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  const r = await fetch(u, { headers: { Authorization: 'Bearer ' + (localStorage.getItem('px.token') || '') } });
+  // Errors can be plain text (a 401 or a bad Host), so parse JSON only when it is.
+  const text = await r.text();
+  let j = null;
+  if (/json/.test(r.headers.get('Content-Type') || '')) { try { j = JSON.parse(text); } catch { /* reported below */ } }
+  if (!r.ok) throw new Error(j?.error || text.trim() || `${r.status} ${r.statusText}`);
+  if (!j) throw new Error('px ui sent something that is not JSON: ' + text.slice(0, 200));
   return j;
 };
 
@@ -176,7 +192,10 @@ async function loadOlder() {
   const gen = S.gen;
   try {
     const j = await api('requests', { ...params(), limit: 60, before_id: S.oldest });
-    if (gen === S.gen) { S.more = j.more; append(j.rows); }
+    if (gen === S.gen) {
+      S.more = j.more; append(j.rows);
+      for (const id of j.pending) S.watch.add(id);
+    }
   } catch (e) { fail(e); }
   loadingOlder = false;
 }
@@ -198,23 +217,27 @@ async function poll() {
         S.cursor = Math.max(S.cursor, j.more ? (j.rows[0]?.id || S.cursor) : j.max_id);
         prepend(j.rows);
         for (const id of j.pending) S.watch.add(id);
-        // Rows still in flight, shown or not: read them again until they finish.
+        // Rows still in flight, shown or not: read them again until they finish,
+        // 200 a request. An id leaves the watch only once px says it is final.
         const open = new Set(S.watch);
         for (const r of S.rows.values()) if (r.state === 'pending') open.add(r.id);
-        if (open.size) {
-          const ids = [...open].sort((a, b) => b - a).slice(0, 200);
-          const u = await api('requests', { ...params(), ids: ids.join(',') });
-          if (gen === S.gen) {
-            for (const r of u.rows) {
-              const was = S.rows.get(r.id);
-              if (!was) insertSorted(r);
-              else {
-                patchRow(r);
-                if (r.id === S.sel && was.state !== r.state) openDetail(r.id, true);
-              }
+        const ids = [...open].sort((a, b) => b - a);
+        for (let k = 0; k < ids.length && gen === S.gen; k += 200) {
+          const chunk = ids.slice(k, k + 200);
+          const u = await api('requests', { ...params(), ids: chunk.join(',') });
+          if (gen !== S.gen) break;
+          for (const r of u.rows) {
+            const was = S.rows.get(r.id);
+            if (!was) {
+              // Below the loaded rows, it comes with the next page.
+              if (!S.more || r.id > S.oldest) insertSorted(r);
+            } else {
+              patchRow(r);
+              if (r.id === S.sel && was.state !== r.state) openDetail(r.id, true);
             }
-            S.watch = new Set(u.pending);
           }
+          const still = new Set(u.pending);
+          for (const id of chunk) if (!still.has(id)) S.watch.delete(id);
         }
         setDot('ok');
       }
@@ -267,7 +290,7 @@ function renderDetail(keepScroll) {
       h('span', 'm text-[var(--accent)]', r.method),
       h('span', 'mono tabular-nums font-semibold ' + ccls(r), r.status || r.state),
       h('span', 'text-[var(--dim)] text-xs', [d.proto, clock(r.t), dur(r), r.size ? size(r.size) : '', d.ttfb_ms ? 'first byte ' + d.ttfb_ms + ' ms' : ''].filter(Boolean).join('  ·  ')),
-      h('span', 'ml-auto flex gap-1', copyBtn('Copy URL', () => d.url), copyBtn('Copy as cURL', () => curl(d, reqH)))),
+      h('span', 'ml-auto flex gap-1', copyBtn('Copy URL', () => d.url), copyBtn('Copy as cURL', () => d.curl))),
     h('div', 'mono text-[12px] break-all mt-1.5 mb-2 select-text', d.url),
     h('div', 'flex', tab('req', 'Request'), tab('resp', 'Response')));
   head.lastChild.setAttribute('role', 'tablist');
@@ -288,13 +311,6 @@ function copyBtn(label, get) {
   };
   return b;
 }
-const q1 = (s) => "'" + s.replace(/'/g, "'\\''") + "'";
-function curl(d, reqH) {
-  const parts = ['curl', '-X', d.row.method, q1(d.url)];
-  for (const [k, v] of reqH) if (!/^(host|content-length)$/i.test(k)) parts.push('-H', q1(k + ': ' + v));
-  if (d.req.body && d.req.body.text) parts.push('--data-raw', q1(d.req.body.text));
-  return parts.join(' ');
-}
 
 function headersTable(hs) {
   const t = h('div', 'mono text-[12px] leading-5 mb-4 select-text');
@@ -306,12 +322,15 @@ function headersTable(hs) {
   }
   return t;
 }
-// Highlights JWTs and URLs inside a header value.
+// Highlights JWTs and URLs inside a header value. Other words match too, whole,
+// so a JWT that fails to match isn't tried again inside the same word: a value
+// of eyJeyJeyJ… would cost the square of its length.
 function linkify(v) {
   const out = [];
   let last = 0;
-  for (const m of v.matchAll(/eyJ[\w-]+\.[\w-]+\.[\w-]*|https?:\/\/[^\s;,"']+/g)) {
-    out.push(v.slice(last, m.index), h('span', m[0].startsWith('eyJ') ? 'tok-l' : 'tok-s', m[0]));
+  for (const m of v.matchAll(/(eyJ[\w-]+\.[\w-]+\.[\w-]*)|(https?:\/\/[^\s;,"']+)|[\w-]+/g)) {
+    if (!m[1] && !m[2]) continue;
+    out.push(v.slice(last, m.index), h('span', m[1] ? 'tok-l' : 'tok-s', m[0]));
     last = m.index + m[0].length;
   }
   out.push(v.slice(last));
@@ -323,7 +342,7 @@ const MAX_HL = 200000;
 let pretty = true, wrap = false;
 function bodyView(side) {
   const wrapEl = h('div');
-  if (side.frames) return framesView(side.frames);
+  if (side.frames) return framesView(side.frames, detailData.row.id);
   const b = side.b;
   if (!b || b.error) return h('div', 'text-[var(--dim)]', b?.error || 'No body.');
   if (b.binary) return h('div', 'text-[var(--dim)]', `Binary body, ${size(b.size || 0)}. Not shown. px body ID saves it.`);
@@ -331,9 +350,11 @@ function bodyView(side) {
   const ct = hdr(side.h, 'content-type');
   const kind = detectKind(ct, b.text);
   let text = b.text;
-  if (pretty && kind === 'json') text = prettyJSON(text);
+  if (pretty && kind === 'json') { try { text = prettyJSON(text); } catch (e) { console.warn(e); } }
   const pre = h('pre', 'body mono text-[12px] select-text' + (wrap ? ' wrap' : ''));
-  pre.append(...(text.length > MAX_HL ? [text] : highlight(text, kind)));
+  let parts = [text];
+  if (text.length <= MAX_HL) { try { parts = highlight(text, kind); } catch (e) { console.warn(e); } }
+  pre.append(...parts);
   const bar = h('div', 'flex items-center gap-2 mb-2 text-[var(--dim)] text-xs',
     h('span', '', (kind === 'text' ? 'text' : kind) + ' · ' + size(b.size)),
     h('span', 'flex-1'),
@@ -347,11 +368,14 @@ function bodyView(side) {
 }
 // Re-indents the text as sent. Parsing and stringifying would round big integers,
 // drop duplicate keys and reorder numeric keys, which hides what a tester looks for.
+// The indentation grows with the square of the depth, so a body that would come
+// out over four times its size (a [[[…]]] body, say) stays as sent.
 function prettyJSON(t) {
   try { JSON.parse(t); } catch { return t; }
+  const cap = 4 * t.length + 65536;
   let o = '', ind = 0, str = false, esc = false;
   const nl = () => '\n' + '  '.repeat(ind);
-  for (let i = 0; i < t.length; i++) {
+  for (let i = 0; i < t.length && o.length <= cap; i++) {
     const c = t[i];
     if (str) { o += c; if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') str = false; continue; }
     if (c === '"') { str = true; o += c; }
@@ -365,7 +389,7 @@ function prettyJSON(t) {
     else if (c === ':') o += ': ';
     else if (!/\s/.test(c)) o += c;
   }
-  return o;
+  return o.length > cap ? t : o;
 }
 function toggle(label, on, enabled, set) {
   const b = h('button', 'chip', label);
@@ -374,14 +398,18 @@ function toggle(label, on, enabled, set) {
   b.onclick = () => { set(!on); renderDetail(true); };
   return b;
 }
-function framesView(frames) {
+function framesView(frames, id) {
   if (!frames.length) return h('div', 'text-[var(--dim)]', 'No frames recorded.');
   const box = h('div', 'mono text-[12px] select-text');
+  if (frames.some((f) => f.truncated)) {
+    box.append(h('div', 'mb-2 text-[var(--warn)] text-xs font-sans', `Frames cut at 4 KB. px show ${id} --ws --max N prints more.`));
+  }
   for (const f of frames) {
     box.append(h('div', 'flex gap-2 py-0.5 border-b border-[var(--line)]',
       h('span', f.dir === 'sent' ? 'c3 w-4' : 'c2 w-4', f.dir === 'sent' ? '→' : '←'),
       h('span', 'text-[var(--dim)] w-16 shrink-0 tabular-nums', '+' + (f.t_ms / 1000).toFixed(2) + 's'),
-      h('span', 'break-all', f.text || `${f.op} · ${f.len} bytes`)));
+      h('span', 'break-all', f.text || `${f.op} · ${f.len} bytes`,
+        f.truncated ? h('span', 'text-[var(--dim)]', ` … ${size(f.len)} in all`) : null)));
   }
   return box;
 }
@@ -399,29 +427,50 @@ function detectKind(ct, text) {
   return 'text';
 }
 
-// One small regex tokenizer per language; groups name the token class.
+// One small regex tokenizer per language: [sticky regex, class] rules, tried in
+// order at each position. A class can be a function of the text after the
+// match, returning the class, '' to pass the match as plain text, or null to
+// try the next rule. Bodies can be hostile, so the highlight stays linear: no
+// rule scans ahead past its own match (an unclosed comment or string runs to
+// the end), and what a rule scanned is consumed rather than scanned again from
+// the next position.
+const followedBy = (re) => (t, end) => { re.lastIndex = end; return re.test(t); };
+const colonNext = followedBy(/\s*:/y);
+// The next brace after end, found once per stretch of text: m caches it.
+const braceAfter = (t, end, m) => {
+  if (!(m.brace >= end)) {
+    const re = /[{}]/g;
+    re.lastIndex = end;
+    m.brace = re.test(t) ? re.lastIndex - 1 : t.length;
+  }
+  return t[m.brace];
+};
 const LANGS = {
-  json: [[/"(?:[^"\\]|\\.)*"(?=\s*:)/y, 'k'], [/"(?:[^"\\]|\\.)*"/y, 's'], [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, 'n'], [/\b(?:true|false|null)\b/y, 'l'], [/[{}\[\],:]/y, 'p']],
-  html: [[/<!--[\s\S]*?-->/y, 'c'], [/<\/?[a-zA-Z][\w:-]*/y, 't'], [/\s[\w:-]+(?==)/y, 'k'], [/"[^"]*"|'[^']*'/y, 's'], [/\/?>/y, 't']],
-  js: [[/\/\/[^\n]*|\/\*[\s\S]*?\*\//y, 'c'], [/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/y, 's'], [/\b(?:const|let|var|function|return|if|else|for|while|new|class|import|export|from|async|await|try|catch|throw|typeof|this|switch|case|break|default)\b/y, 'k'], [/\b(?:true|false|null|undefined)\b/y, 'l'], [/\b\d+(?:\.\d+)?\b/y, 'n']],
-  css: [[/\/\*[\s\S]*?\*\//y, 'c'], [/"[^"]*"|'[^']*'/y, 's'], [/[.#]?[\w-]+(?=[^{}]*\{)/y, 't'], [/[\w-]+(?=\s*:)/y, 'k'], [/-?\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms)?/y, 'n']],
-  form: [[/[^&=]+(?==)/y, 'k'], [/=[^&]*/y, 's'], [/&/y, 'p']],
+  json: [[/"(?:[^"\\]|\\.)*"?/y, (t, end) => colonNext(t, end) ? 'k' : 's'], [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, 'n'], [/\b(?:true|false|null)\b/y, 'l'], [/[{}\[\],:]/y, 'p']],
+  html: [[/<!--[\s\S]*?(?:-->|$)/y, 'c'], [/<\/?[a-zA-Z][\w:-]*/y, 't'], [/\s[\w:-]+(?==)/y, 'k'], [/"[^"]*"|'[^']*'/y, 's'], [/\/?>/y, 't']],
+  js: [[/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/y, 'c'], [/"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\[\s\S])*`?/y, 's'], [/\b(?:const|let|var|function|return|if|else|for|while|new|class|import|export|from|async|await|try|catch|throw|typeof|this|switch|case|break|default)\b/y, 'k'], [/\b(?:true|false|null|undefined)\b/y, 'l'], [/\b\d+(?:\.\d+)?\b/y, 'n']],
+  // A word is a selector when the next brace opens a block, a property when a colon follows.
+  css: [[/\/\*[\s\S]*?(?:\*\/|$)/y, 'c'], [/"[^"]*"|'[^']*'/y, 's'], [/[.#]?[\w-]+/y, (t, end, m) => braceAfter(t, end, m) === '{' ? 't' : null], [/[\w-]+/y, (t, end) => colonNext(t, end) ? 'k' : null], [/-?\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms)?/y, 'n'], [/[\w-]+/y, '']],
+  form: [[/[^&=]+/y, (t, end) => t[end] === '=' ? 'k' : ''], [/=[^&]*/y, 's'], [/&/y, 'p']],
 };
 function highlight(text, kind) {
   const rules = LANGS[kind];
   if (!rules) return [text];
-  const out = [];
+  const out = [], memo = {};
   let plain = 0, i = 0;
   const flush = (to) => { if (to > plain) out.push(text.slice(plain, to)); };
   while (i < text.length) {
-    let hit = null;
-    for (const [re, cls] of rules) {
+    let end = 0, cls = null;
+    for (const [re, c] of rules) {
       re.lastIndex = i;
-      const m = re.exec(text);
-      if (m && m[0].length) { hit = [m[0], cls]; break; }
+      if (!re.test(text) || re.lastIndex === i) continue;
+      end = re.lastIndex;
+      cls = typeof c === 'function' ? c(text, end, memo) : c;
+      if (cls != null) break;
     }
-    if (hit) { flush(i); out.push(h('span', 'tok-' + hit[1], hit[0])); i += hit[0].length; plain = i; }
-    else i++;
+    if (cls == null) i++;
+    else if (!cls) i = end;
+    else { flush(i); out.push(h('span', 'tok-' + cls, text.slice(i, end))); i = plain = end; }
   }
   flush(text.length);
   return out;

@@ -81,7 +81,7 @@ These were settled with the user. Do not reopen them.
 
 Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that differ only in case are one name, on every system: macOS folders ignore case, so `Acme` would open `acme`'s store a second time. `px target add Acme` beside `acme` exits 2 naming `acme`, and the proxy's 407 and `-t Acme` say so too.
 
-- `serve` moves each `~/.px/instances/<name>` left by the one-daemon-per-instance px to `targets/<name>` once, keeping its traffic and mirror setting. It writes `target.json` before moving the folder, so a crash leaves the folder in `instances/` for the next start. An old daemon still holding its instance's lock stops the move with exit 2, and an old `px prune` holding it asks to wait. A name that isn't a valid target name stays, with the fix in px.log, and `px start` says some weren't moved.
+- `serve` moves each `~/.px/instances/<name>` left by the one-daemon-per-instance px to `targets/<name>` once, keeping its traffic and mirror setting. It writes `target.json` before moving the folder, so a crash leaves the folder in `instances/` for the next start. An old daemon still holding its instance's lock stops the move with exit 2, and an old `px prune` holding it asks to wait. An instance it can't move stays, with a fix in px.log, and the others still move: one whose name isn't a valid target name, and one whose name a target already has, names that differ only in case included (px.log gives the `mv` that keeps it as a new target, `NAME-old`). `px start` then says some weren't moved. Files in `instances/`, such as macOS's `.DS_Store`, are no instance: they are ignored, and removed with `instances/` once no instance is left.
 
 - The first command that needs the CA creates it, `px ca` included. Its common name is `px CA`, so a person can find it in Keychain Access.
 - `start` and the mirror run px itself through `os.Executable()`, never through PATH.
@@ -98,6 +98,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 **Target and label**
 - Read `Proxy-Authorization: Basic`. The username is the target, a name px has. The password is the label: at most 64 characters of `[A-Za-z0-9._+-]` (an `@` breaks curl's proxy URL).
 - Otherwise answer `407` with `Proxy-Authenticate: Basic realm="px"`, and a one-line hint in both the reason phrase and the body that fits the case: without credentials `curl -x http://acme:me@127.0.0.1:8090 …` or `eval "$(px env -t acme --label me)"`; for an unknown target `px has no target X: px target add X`; for a bad label, the label rule. A target whose store fails to open gets a 502 with the error.
+- After the 407, px ends its side of the connection and reads what the client still sends, for up to 2 s and 64 MB, before closing. Closing with unread bytes sends a reset, which can beat the 407: Python's `requests` sends its whole body before it reads, and got only the reset.
 - curl over HTTPS shows only `CONNECT tunnel failed, response 407`, so `px --help` quotes that message and its fix.
 - A CONNECT's target and label apply to every request in its tunnel. Never forward `Proxy-*` headers.
 
@@ -115,17 +116,29 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
   - Its `DialTLSContext` returns the connection from the handshake the first time, then dials fresh, offering only that protocol.
 
   It survives `Connection: close` and GOAWAY; binding one client connection per tunnel does not (shown in a test run). Call `CloseIdleConnections` when the tunnel ends. Don't use x/net/http2: Go 1.27 keeps its own h2 internally.
-- **Failed dial:** finish the client handshake as http/1.1 and answer each request with a 502, recorded with state `error`, so dead hosts stay in history.
+- **Failed dial:** finish the client handshake as http/1.1, or h2 for a client that offers only h2 (gRPC), and answer each request with a 502, recorded with state `error`, so dead hosts stay in history. On HTTP/1.1 the 502 carries `Connection: close`, so the client's next request opens a new tunnel. Each request dials again, offering the client's protocol, unless the last dial failed under a second ago (requests at once share one dial), so a host that comes back is reached in the same h2 tunnel.
+- **First request on the handshake's connection:** the client may send it after the server has closed that idle connection (Chrome preconnects; a server with a 1 s `ReadHeaderTimeout` against a client idle for 2 s gave `502 px: EOF`). Go retries only on connections it reused. Before the first request on h1, a 1 ms read tells whether the server has closed it; then px dials anew (an h2 server sends SETTINGS first, so h2 skips the check). When a request on that connection still fails before any response byte and px still has the whole request (no body, or a body not yet read), send it once more on a fresh connection, but only if it is idempotent or was never written, as Go does: a server may have acted on a POST before the connection broke.
 - **Dead pooled connections:** after a network change pooled upstream connections can be dead while Go still holds them, and Go's h2 client doesn't retry the failed write. When a request with no body fails with a write error, send it again if it is idempotent (GET, HEAD, OPTIONS, TRACE) or was never written. Only h2's `WroteRequest` trace proves the server has a request; h1 fires it before the flush. A write error can still come after the server has the request: the h2 read loop failing to ack a PING aborts every stream with that error. Each failure closes its connection and the next pooled one may be dead too, so try up to 6 more times. A request with a body gets the 502: px streamed its body and has nothing to replay.
+- **A failed request keeps its body** (Decision 3). The transport reads a body only as it sends it, and not at all after a failed dial, so before the 502 px reads the rest of the client's body into the record: for up to 2 s and 64 MB, so a slow or endless body can't hold the 502 back. A client still waiting for 100 Continue isn't asked for its body.
 - **Loopback and link-local:** refuse dials to them unless the requested host is literally `localhost`, `127.0.0.1` or `::1`. Behind a proxy, Chrome lets px resolve names, so without this a hostile page could reach the tester's local services through DNS rebinding.
 
 **Nothing changes in transit** (Decision 5). Go changes requests and responses unless told not to; the earlier review saw each of these.
 - The upstream gets:
-  - the request target exactly as received, not re-escaped, with the query untouched (Go turns `/a|b^c` into `/a%7Cb%5Ec` and drops a query it can't parse, such as `?x=%zz`);
-  - the received headers minus `Proxy-*`.
+  - the request target exactly as received, not re-escaped, with the query untouched (Go turns `/a|b^c` into `/a%7Cb%5Ec` and drops a query it can't parse, such as `?x=%zz`). That includes:
+    - a path starting with `//`: as `URL.Opaque` Go would send it in absolute form, so it goes as `Path` and `RawPath`, unless Go would escape it, and then in absolute form, which servers must accept;
+    - absolute form inside a tunnel, forwarded as received. Go's server has already set `Host` from its authority and dropped the `Host` header, so that one is lost;
+    - `OPTIONS *`: the server sets `DisableGeneralOptionsHandler`, or Go answers it itself and nothing is recorded;
+  - the received headers minus `Proxy-*`, and the request's trailers.
 - px adds nothing upstream: no `User-Agent`, no `Accept-Encoding`, no `X-Forwarded-*`. `httputil.ReverseProxy` changes `X-Forwarded-For`, so don't use it as-is.
 - The client gets only the upstream's headers. When the upstream sent no `Content-Type` or `Date`, set them to nil so Go doesn't add them.
+- **Expect: 100-continue** (HTTP/1.1). Go's server sends 100 Continue as soon as the body is read, so the transports set `ExpectContinueTimeout` (1 s), and px forwards the server's 100 and reads the body only after it, or once that second has passed. When the server answers with a final status first, Go's transport would still send the body to keep its connection; px fails that read instead, so the client gets no 100 and the server no body.
+- **1xx responses** (103 Early Hints) reach the client from `Got1xxResponse`, their headers removed again before the final response; not to an HTTP/1.0 client, nor once Go's server may be writing its own 100 Continue on the same connection (an Expect body read after the 1 s wait).
 - Go's server still normalizes HTTP/1.1 header case and order, and rejects malformed requests; that's accepted.
+- Go's client changes a few requests too. Fixing that would mean writing an HTTP/1.1 client, so it's accepted:
+  - a request without a body gets `Content-Length: 0` if it is a POST, PUT or PATCH (many servers expect one), and none otherwise, whatever the client sent;
+  - only the first `User-Agent` goes, and none when it is empty: Go writes that header itself, on h1 and h2;
+  - HTTP/1.0 goes out as HTTP/1.1, the only version Go writes, with `Host` set to the dialed host and port when the client sent none;
+  - on h2, Go's server drops `Expect: 100-continue` and sends the 100 itself when the body is read, so an h2 server never sees it.
 
 **Streaming**
 - Forward every chunk and flush it as soon as it is read, for every response and not only SSE.
@@ -140,6 +153,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **WebSockets** (an HTTP/1.1 Upgrade)
 - After `101`, relay the bytes both ways untouched while parsing frames for the record: direction, opcode, length, time and unmasked payload.
+- A side that ends cleanly half-closes the other side's write (FIN, or a TLS close_notify) while the other direction carries on, so a client can send its last frame, shut down its write and still get the reply. Both close once that direction ends too, or after 30 s without a byte.
 - permessage-deflate is decoded one direction at a time, in order, keeping the window. Chrome uses context takeover, so each message depends on the ones before.
 - px uses the standard h2 server, which does not advertise extended CONNECT, so Chrome opens WebSockets over HTTP/1.1.
 
@@ -196,7 +210,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **Commands**
 
-`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`, with a token (in `ui.json`, 0600) in a cookie set by the `?token=` link `px ui` prints. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login (Linux: at boot, with linger) and restart them on failure, not after a clean stop.
+`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`. Its API needs a token (in `ui.json`, 0600): the page takes it from the `?token=` link `px ui` prints, keeps it in `localStorage` and drops it from the address, and sends `Authorization: Bearer TOKEN` with each call. Not a cookie: cookies ignore the port, so every server on 127.0.0.1 the browser visits would get it. The page's own files hold no data and load without it. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login (Linux: at boot, with linger) and restart them on failure, not after a clean stop.
 
 | Command | Does |
 |---|---|
@@ -222,6 +236,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - The body goes inline only if it is text of at most 2,000 characters whose only control characters are `\n` and `\t`. Otherwise it is saved to `exports/<id>.body` and referenced by absolute path, because an agent retyping a multipart body loses the CRs.
 - By default the command goes through px to this target with the caller's label (`PX_LABEL`, else `curl`) and `-k`.
 - `--direct` drops the proxy for a portable PoC.
+- A target that ends in a bare `?` (`/a?`) replays as `/a`: rows keep the path and the query, not whether a `?` came with no query, and keeping it would change the schema of every store. That's accepted.
 - `--config FILE` writes a curl config instead, for `curl -K`: the proxy, `-k`, and the same headers minus `Content-Type` and `Cookie`.
   - The cookies go to a jar, `FILE.jar`, in Netscape format: the request's host, path `/`, secure for https, and session expiry.
   - The config both reads the jar (`cookie = "FILE.jar"`) and updates it (`cookie-jar = "FILE.jar"`). Cookies the server sets or rotates then carry over to the next replay; this Mac's curl 8.7.1 showed it.
@@ -267,7 +282,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 **Queue and limits**
 - A bounded channel of 10,000. When it is full, drop the job, add one to the counter `px ps` shows, and never slow the proxy.
 - `max(1, NumCPU/4)` workers per target, and at most that many `px fmt` children at once across all targets.
-- Skip any job whose (URL, body hash) was already processed.
+- Skip a job whose file already holds its body hash. A file counts only if it is in the mirror folder, so after `--mirror` moves the folder, or once it is deleted, a body that comes again is written again. A job that was skipped, such as one with an unsafe path, isn't redone for the same (URL, body hash).
 
 **Formatting** happens in a child process (`px fmt`, reading stdin and writing stdout), killed after 10 s; on failure or timeout the original is written.
 - Hostile JS (1 MB of `!`, long `x=>` chains) ends esbuild with a fatal stack overflow that no `recover` catches, and `Transform` can't be cancelled. That's why it runs in a child.
@@ -301,7 +316,7 @@ static/
   - An inline script takes the page's file name with `.inline-N.js` in place of its extension, N counting from 1 in document order. When a newer version of the page has fewer, the extra files are emptied, so no stale script looks current.
 - **Same file:** the same path with a different query maps to the same file, and a new body is a new version.
 - **No collisions by design:** every file ends in `.js` or `.html`, so a page at `/a` (`a.html`) and a script at `/a/b.js` (`a/b.js`) don't collide. Paths that differ only in case share one file on macOS; that's accepted.
-- **`README.md`** is written when the mirror is created, and rewritten when px's own text changes (a README.md that doesn't start `# px mirror of` is never touched), in at most ten lines, for an agent that finds the folder before it knows px:
+- **`README.md`** is written when there is none, and rewritten when px's own text changes (a README.md that doesn't start `# px mirror of` is never touched), in at most ten lines, for an agent that finds the folder before it knows px:
   - what the folder is, and its target (`--mirror DIR` hides the name);
   - the rules above, and that HTML is mirrored only when a browser loaded it as a page;
   - old versions with `git log --oneline -5 -- <file>` and `git show <commit>:<file>` (a checkout would leave an old file looking current);
@@ -310,12 +325,14 @@ static/
 
 **Confinement** (hostile input). Go decodes `%2f` in `URL.Path`, so `/..%2f..%2fLibrary%2fLaunchAgents%2fx.plist` would land outside the folder.
 - Build each path by splitting `URL.EscapedPath()` on `/` and unescaping each segment.
-- Skip the file, and count it, if a segment other than the last is empty, or any segment is `.`, `..`, `.git` in any case, contains `/`, `\` or NUL, or is over 255 bytes.
+- Skip the file, and count it, if a segment other than the last is empty, or any segment is `.`, `..`, or what git takes for `.git` (`.git` or `git~1` in any case, either with trailing dots or spaces or a `:` stream, or `.git` with code points HFS+ ignores), contains `/`, `\` or a control character, or is over 255 bytes.
 - Write only through `os.Root` on the mirror folder. A write that fails, such as a file where a folder must go, is skipped and counted.
 
 **Versions**
-- The mirror folder is a go-git repo with one committer goroutine.
-- When no mirror file has changed for 5 s, or at most 60 s after the first change, commit every changed file in one commit, with `AddWithOptions{SkipStatus: true}` per path. Without SkipStatus, go-git re-hashes the whole worktree on each Add.
+- The mirror folder is a go-git repo with one committer goroutine. px makes it and marks it as its own in `.git/config` (`[px] mirror = true`); a mirror from before the mark is known by px's README.
+- A `--mirror DIR` that is a git repo px didn't make is left alone, and the target runs without a mirror, with the fix in px.log: a commit there would take whatever its owner staged.
+- Except on Windows, px sets `core.protectNTFS = false` in the mirror, so go-git takes names only Windows reserves, such as `aux.js` or a host `con.example.com`.
+- When no mirror file has changed for 5 s, or at most 60 s after the first change, commit every changed file in one commit, with `AddWithOptions{SkipStatus: true}` per path. Without SkipStatus, go-git re-hashes the whole worktree on each Add. A path go-git refuses is logged, counted and left out, so it can't keep the others out.
 - The commit message lists each path with its px request id.
 - Every file is versioned, pages and inline scripts included. Record each version in `static_versions` with its commit hash.
 
@@ -359,7 +376,7 @@ The px extension:
   - Answers `webRequest.onAuthRequired` (`asyncBlocking`) only when `isProxy` is true and the challenger is `127.0.0.1:PORT`, with `{username: target, password: label}`. With no target it cancels, so pages fail and nothing goes around px. It answers each request id once, then cancels, so a rejected target or label can't loop.
   - **Fallback**, only while on and "browse directly" is ticked: when `GET http://127.0.0.1:PORT/` doesn't return px's answer within 2 s, the extension clears the proxy setting, so the profile browses directly and px sees nothing. It checks when the setting changes or the worker starts, when a request fails with `net::ERR_PROXY_CONNECTION_FAILED` (a failed `GET` page load is then reloaded directly), on each page load while direct, and every 30 s (`chrome.alarms`). The page load that finds px back still goes direct; the next request goes through px. Unticked, a stopped px makes pages fail, so nothing goes around px unseen.
 - **Storage:** `chrome.storage.local`, so each profile keeps its own target, label and switches.
-- **Target and label changes:** Chrome caches proxy credentials, so a changed target or label applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, which restarts every profile. Closing the windows isn't enough on macOS. The popup says so. The first target set applies at once, since nothing was cached.
+- **Target and label changes:** Chrome caches proxy credentials per proxy host and port, so the proxy host is named after a hash of the target and label, `pHASH.localhost` (always loopback): each pair has its own cached credentials, and a changed target or label applies at the next request, without restarting Chrome. The popup says so.
 - **Badge:** `ON` while traffic goes through px, `SET` while on with no target (pages fail), `DOWN` while the fallback browses directly (the tooltip says why), empty while off. Chrome fits only about four characters, so a label wouldn't fit.
 - **Install:** `chrome://extensions`, Developer mode, Load unpacked on the `extension/` folder of the px clone, documented in the README.
 
@@ -446,6 +463,7 @@ Commit after each step, with its tests passing.
 All of these must pass, with their output shown.
 
 **1. Build.** `go vet ./...`, `go test -race ./...` (unit tests) and `CGO_ENABLED=0 go build ./cmd/px` pass.
+The proxy's unit tests run it in-process, so `-race` sees its goroutines: `//x`, absolute form, `OPTIONS *`, request trailers and HTTP/1.0 reach a raw server as sent; Expect against a server that sends 100 late, one that refuses with 413 (the client gets no 100, the server no body) and one that never answers; 103 on h1 and h2; a first request after the server closed the handshake's connection (h1, h2, Expect); a dead host on h1 (`Connection: close`) and h2-only, then back in the same tunnel; a 407 read by a client that sends its whole body first.
 
 **2. End to end** (`go test -tags e2e ./...`)
 - px runs as a subprocess built without `-race`, against local TLS test servers (h2 and HTTP/1.1), with a temporary `PX_HOME` and random ports. Each test shows:
@@ -456,9 +474,10 @@ All of these must pass, with their output shown.
   - when the upstream sends `Connection: close` after each response, or GOAWAY, later requests in the same tunnel still succeed.
 - **Nothing changes in transit:** an echo server sees exactly what the client sent. Nothing is added (`User-Agent`, `Accept-Encoding`, `X-Forwarded-For`), and `/a|b^c?x=%zz;y=1&z=2` arrives as-is. A response with no `Content-Type` or `Date` reaches the client without them.
 - **Failure and protocol details:**
-  - a failed dial is a 502 row with state `error`;
+  - a failed dial is a 502 row with state `error`, with the request body recorded (tunnel and plain proxy), and an h2-only client gets one too;
   - response trailers arrive;
-  - an h2 echo works full duplex.
+  - an h2 echo works full duplex;
+  - `OPTIONS *` reaches the server and gets a row.
 - **WebSocket:** 100 text and binary frames each way with permessage-deflate and context takeover, using `coder/websocket` as the peer. They are recorded in order, and `px show --ws` prints them decoded.
 - **Encodings:** for gzip, br and zstd responses, the stored bytes match the server's (SHA-256), and `--resp` and `px show` see the decoded text.
 - **Targets and labels:** no credentials, an unknown target and a bad label each get a 407 with their hint; the label is recorded; `--label` filters on it. A target added while px runs takes traffic at once, into its own store (`px ls -t` sees only its own). With two targets and no `-t`, commands name both. An old `instances/NAME` folder becomes target `NAME` with its traffic, unless its old daemon still runs. The `px env` lines route curl, Node and Python through px with the target and label; without `--label`, `px env` keeps `PX_LABEL` or picks a random `adjective_noun`, the same words as the extension's.

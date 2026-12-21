@@ -133,6 +133,9 @@ func run(args []string) int {
 		return 0
 	}
 	if err != nil {
+		if c.name == "env" { // eval "$(px env --lable me)" && curl must stop too
+			fmt.Println("false")
+		}
 		note("%v: px %s --help", err, c.name)
 		return 2
 	}

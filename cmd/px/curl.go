@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"flag"
 	"fmt"
 	"io"
@@ -14,12 +15,13 @@ import (
 const curlHelp = `px curl ID [--direct] [--config FILE]
 
 Prints a curl command that repeats request ID: every header inline except
-Host (kept when it differs from the URL's), Content-Length, Connection,
-Accept-Encoding and Proxy-*, plus
+Host (kept when it differs from the URL's), Content-Length (kept when a
+bodyless request sent 0), Connection, Accept-Encoding and Proxy-*, plus
 --compressed, --path-as-is -g and the recorded HTTP version. Short text
 bodies go inline; others are saved to exports/ID.body and named by path.
-By default it goes through px to this target with your label (PX_LABEL,
-else curl) and -k.
+A request target curl would change (a raw #, space or non-ASCII byte) is
+sent with --request-target. By default it goes through px to this target
+with your label (PX_LABEL, else curl) and -k.
 
 Flags:
   --direct        no proxy, for a portable PoC
@@ -67,148 +69,261 @@ func setupCurl(fs *flag.FlagSet) func([]string) error {
 			return err
 		}
 		stdout.budget = 0
-		label := os.Getenv("PX_LABEL")
-		if !labelRE.MatchString(label) {
-			label = "curl"
+		proxy := ""
+		if !*direct {
+			label := os.Getenv("PX_LABEL")
+			if !labelRE.MatchString(label) {
+				label = "curl"
+			}
+			proxy = fmt.Sprintf("http://%s:%s@127.0.0.1:%d", tg.name, label, loadDaemon().Port)
 		}
-		proxy := fmt.Sprintf("http://%s:%s@127.0.0.1:%d", tg.name, label, loadDaemon().Port)
-		version := "--http1.1"
-		if r.proto == "h2" {
-			version = "--http2"
+		cmd, notes, err := curlCmd(db, tg.dir, r, proxy, *config)
+		if err != nil {
+			return err
 		}
-		type hdr struct{ k, v string }
-		var hdrs []hdr
-		has := map[string]bool{}
-		for _, l := range strings.Split(getHeaders(db, id, 0), "\n") {
-			k, v, ok := strings.Cut(l, ": ")
-			lk := strings.ToLower(k)
-			if !ok || lk == "host" && v == r.authority() || lk == "content-length" || lk == "connection" || lk == "accept-encoding" || strings.HasPrefix(lk, "proxy-") {
-				continue
-			}
-			hdrs = append(hdrs, hdr{k, v})
-			has[lk] = true
+		for _, n := range notes {
+			note("%s", n)
 		}
-		data := ""
-		if r.reqHash != "" {
-			rc, _, err := openSide(db, tg.dir, r, 0)
-			if err != nil {
-				return err
-			}
-			defer rc.Close()
-			head := make([]byte, 8001) // 2,000 characters take at most 8,000 bytes
-			n, err := io.ReadFull(rc, head)
-			if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-				return err
-			}
-			if head = head[:n]; n <= 8000 && inlineText(head) {
-				data = sq(string(head))
-			} else if n > 0 {
-				p := filepath.Join(tg.dir, "exports", strconv.FormatInt(id, 10)+".body")
-				if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-					return err
-				}
-				f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-				if err != nil {
-					return err
-				}
-				_, err = f.Write(head)
-				if err == nil {
-					_, err = io.Copy(f, rc)
-				}
-				if cerr := f.Close(); err == nil {
-					err = cerr
-				}
-				if err != nil {
-					return err
-				}
-				data = sq("@" + p)
-			}
-		}
-		// curl adds these unless told not to; the recorded request didn't have them.
-		for _, k := range []string{"User-Agent", "Accept", "Content-Type"} {
-			if !has[strings.ToLower(k)] && (k != "Content-Type" || data != "") {
-				hdrs = append(hdrs, hdr{k + ":", ""})
-			}
-		}
-		method := ""
-		switch {
-		case r.method == "HEAD":
-			method = "--head"
-		case r.method == "GET" && data == "", r.method == "POST" && data != "":
-		default:
-			method = "-X " + sq(r.method)
-		}
-		hline := func(h hdr) string {
-			switch {
-			case strings.HasSuffix(h.k, ":"):
-				return h.k // curl's syntax to drop a header
-			case h.v == "":
-				return h.k + ";" // curl's syntax for an empty one
-			}
-			return h.k + ": " + h.v
-		}
-		var cmd []string
-		if *config == "" {
-			cmd = append(cmd, "curl")
-			if !*direct {
-				cmd = append(cmd, "-x", sq(proxy))
-			}
-			cmd = append(cmd, "-k", "--compressed", "--path-as-is", "-g", version)
-			for _, h := range hdrs {
-				cmd = append(cmd, "-H", sq(hline(h)))
-			}
-		} else {
-			var c strings.Builder
-			fmt.Fprintf(&c, "# px curl %d: use with curl -K %s\n", id, *config)
-			if !*direct {
-				fmt.Fprintf(&c, "proxy = %s\n", cq(proxy))
-			}
-			c.WriteString("insecure\ncompressed\npath-as-is\ngloboff\n" + strings.TrimPrefix(version, "--") + "\n")
-			var cookies []string
-			for _, h := range hdrs {
-				switch strings.ToLower(h.k) {
-				case "cookie":
-					cookies = append(cookies, h.v)
-				case "content-type", "content-type:":
-					cmd = append(cmd, "-H", sq(hline(h)))
-				default:
-					fmt.Fprintf(&c, "header = %s\n", cq(hline(h)))
-				}
-			}
-			jar := *config + ".jar"
-			fmt.Fprintf(&c, "cookie = %s\ncookie-jar = %s\n", cq(jar), cq(jar))
-			if err := os.WriteFile(*config, []byte(c.String()), 0600); err != nil {
-				return err
-			}
-			secure := "FALSE"
-			if r.scheme == "https" {
-				secure = "TRUE"
-			}
-			var j strings.Builder
-			j.WriteString("# Netscape HTTP Cookie File\n")
-			for _, line := range cookies {
-				for _, kv := range strings.Split(line, ";") {
-					k, v, _ := strings.Cut(strings.TrimSpace(kv), "=")
-					if k != "" {
-						fmt.Fprintf(&j, "%s\tFALSE\t/\t%s\t0\t%s\t%s\n", r.host, secure, k, v)
-					}
-				}
-			}
-			if err := os.WriteFile(jar, []byte(j.String()), 0600); err != nil {
-				return err
-			}
-			cmd = append([]string{"curl", "-K", sq(*config)}, cmd...)
-		}
-		if method != "" {
-			cmd = append(cmd, method)
-		}
-		if data != "" {
-			cmd = append(cmd, "--data-binary", data)
-		}
-		cmd = append(cmd, sq(r.url()))
-		stdout.printf("%s\n", strings.Join(cmd, " "))
+		stdout.printf("%s\n", cmd)
 		return nil
 	}
+}
+
+// curlCmd builds the curl command that repeats request r: through proxy
+// unless it is "", and with config set, writing that curl config file and
+// its cookie jar. A body that can't go inline is saved to exports/ID.body.
+// The notes are for stderr.
+func curlCmd(db *sql.DB, dir string, r *row, proxy, config string) (string, []string, error) {
+	return curlCmdFrom(db, dir, r, proxy, config, "")
+}
+
+// curlCmdFrom is curlCmd; with pipe set, a body that can't go inline is
+// read from stdin, piped from that command, instead of saved to exports/.
+func curlCmdFrom(db *sql.DB, dir string, r *row, proxy, config, pipe string) (string, []string, error) {
+	var notes []string
+	version := "--http1.1"
+	if r.proto == "h2" {
+		version = "--http2"
+	}
+	type hdr struct{ k, v string }
+	var hdrs []hdr
+	has := map[string]bool{}
+	clZero := ""
+	raw := getHeaders(db, r.id, 0)
+	for _, l := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(l, ": ")
+		lk := strings.ToLower(k)
+		if lk == "content-length" && v == "0" {
+			clZero = k
+		}
+		if !ok || lk == "host" && v == r.authority() || lk == "content-length" || lk == "connection" || lk == "accept-encoding" || strings.HasPrefix(lk, "proxy-") {
+			continue
+		}
+		hdrs = append(hdrs, hdr{k, v})
+		has[lk] = true
+	}
+	// The body: what the store holds, or the .part of a row still in flight
+	// or aborted by px stop.
+	data := ""
+	rc, partial, err := openSide(db, dir, r, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rc.Close()
+	head := make([]byte, 8001) // 2,000 characters take at most 8,000 bytes
+	n, err := io.ReadFull(rc, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", nil, err
+	}
+	head, blen := head[:n], int64(n)
+	switch {
+	case n == 0:
+	case n <= 8000 && inlineText(head):
+		data = "--data-raw " + sq(string(head)) // --data-binary would read a body starting with @ as a file
+	case pipe != "":
+		m, err := io.Copy(io.Discard, rc)
+		if err != nil {
+			return "", nil, err
+		}
+		blen += m
+		data = "--data-binary @-"
+	default:
+		p := filepath.Join(dir, "exports", strconv.FormatInt(r.id, 10)+".body")
+		if blen, err = exportBody(p, head, rc, r); err != nil {
+			return "", nil, err
+		}
+		data = "--data-binary " + sq("@"+p)
+	}
+	if cl := headerValue(raw, "Content-Length"); partial && cl != strconv.FormatInt(blen, 10) && (blen > 0 || cl != "" && cl != "0") {
+		notes = append(notes, fmt.Sprintf("%s; the command sends the %s bytes of its body px has", soFar(r), comma(int(blen))))
+	}
+	if data == "" && clZero != "" {
+		hdrs = append(hdrs, hdr{clZero, "0"}) // curl sends none without a body
+	}
+	// curl adds these unless told not to; the recorded request didn't have them.
+	for _, k := range []string{"User-Agent", "Accept", "Content-Type"} {
+		if !has[strings.ToLower(k)] && (k != "Content-Type" || data != "") {
+			hdrs = append(hdrs, hdr{k + ":", ""})
+		}
+	}
+	// Over HTTP/1.1 curl adds Expect: 100-continue to a big body (over 1 MB,
+	// over 1 KB in older versions).
+	if version == "--http1.1" && blen > 1024 && !has["expect"] {
+		hdrs = append(hdrs, hdr{"Expect:", ""})
+	}
+	method := ""
+	switch {
+	case r.method == "HEAD":
+		method = "--head"
+	case r.method == "GET" && data == "", r.method == "POST" && data != "":
+	default:
+		method = "-X " + sq(r.method)
+	}
+	hline := func(h hdr) string {
+		switch {
+		case strings.HasSuffix(h.k, ":"):
+			return h.k // curl's syntax to drop a header
+		case h.v == "":
+			return h.k + ";" // curl's syntax for an empty one
+		}
+		return h.k + ": " + h.v
+	}
+	var cmd []string
+	if config == "" {
+		cmd = append(cmd, "curl")
+		if proxy != "" {
+			cmd = append(cmd, "-x", sq(proxy))
+		}
+		cmd = append(cmd, "-k", "--compressed", "--path-as-is", "-g", version)
+		for _, h := range hdrs {
+			cmd = append(cmd, "-H", sq(hline(h)))
+		}
+	} else {
+		var c strings.Builder
+		fmt.Fprintf(&c, "# px curl %d: use with curl -K %s\n", r.id, config)
+		if proxy != "" {
+			fmt.Fprintf(&c, "proxy = %s\n", cq(proxy))
+		}
+		c.WriteString("insecure\ncompressed\npath-as-is\ngloboff\n" + strings.TrimPrefix(version, "--") + "\n")
+		var cookies []string
+		for _, h := range hdrs {
+			switch strings.ToLower(h.k) {
+			case "cookie":
+				cookies = append(cookies, h.v)
+			case "content-type", "content-type:":
+				cmd = append(cmd, "-H", sq(hline(h)))
+			default:
+				fmt.Fprintf(&c, "header = %s\n", cq(hline(h)))
+			}
+		}
+		jar := config + ".jar"
+		fmt.Fprintf(&c, "cookie = %s\ncookie-jar = %s\n", cq(jar), cq(jar))
+		if err := os.WriteFile(config, []byte(c.String()), 0600); err != nil {
+			return "", nil, err
+		}
+		secure := "FALSE"
+		if r.scheme == "https" {
+			secure = "TRUE"
+		}
+		var j strings.Builder
+		j.WriteString("# Netscape HTTP Cookie File\n")
+		for _, line := range cookies {
+			for _, kv := range strings.Split(line, ";") {
+				k, v, _ := strings.Cut(strings.TrimSpace(kv), "=")
+				if k != "" {
+					fmt.Fprintf(&j, "%s\tFALSE\t/\t%s\t0\t%s\t%s\n", r.host, secure, k, v)
+				}
+			}
+		}
+		if err := os.WriteFile(jar, []byte(j.String()), 0600); err != nil {
+			return "", nil, err
+		}
+		cmd = append([]string{"curl", "-K", sq(config)}, cmd...)
+	}
+	if method != "" {
+		cmd = append(cmd, method)
+	}
+	if data != "" {
+		cmd = append(cmd, data)
+	}
+	u := r.url()
+	if target, ok := curlTarget(r); ok {
+		origin := r.scheme + "://" + r.authority()
+		u = origin + "/"
+		if strings.HasPrefix(target, "/") {
+			u = origin + curlEscape(target)
+		}
+		// curl sends the target as given, and a plain-HTTP proxy needs the
+		// absolute form.
+		if proxy != "" && r.scheme == "http" {
+			target = origin + strings.TrimPrefix(target, "*")
+		}
+		cmd = append(cmd, "--request-target", sq(target))
+	}
+	cmd = append(cmd, sq(u))
+	if data == "--data-binary @-" {
+		cmd = append([]string{pipe, "|"}, cmd...)
+	}
+	return strings.Join(cmd, " "), notes, nil
+}
+
+// exportBody saves a request body to p: head, then the rest of rc. A file
+// that already holds the stored body is kept.
+func exportBody(p string, head []byte, rc io.Reader, r *row) (int64, error) {
+	if r.reqHash != "" {
+		if h, n, err := hashFile(p); err == nil && h == r.reqHash {
+			return n, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return 0, err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := f.Write(head)
+	var m int64
+	if err == nil {
+		m, err = io.Copy(f, rc)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return int64(n) + m, err
+}
+
+// curlTarget is r's request target when curl, given the URL, would send
+// another: it cuts a raw # and escapes spaces, controls and non-ASCII bytes
+// in the path, and rejects some.
+func curlTarget(r *row) (string, bool) {
+	t := r.path
+	if r.query != "" {
+		t += "?" + r.query
+	}
+	if !strings.HasPrefix(t, "/") {
+		return t, true // OPTIONS *
+	}
+	for i := 0; i < len(t); i++ {
+		if c := t[i]; c == '#' || c <= ' ' || c >= 0x7f {
+			return t, true
+		}
+	}
+	return t, false
+}
+
+// curlEscape percent-encodes the bytes curlTarget looks for, for a URL curl
+// takes.
+func curlEscape(t string) string {
+	var b strings.Builder
+	for i := 0; i < len(t); i++ {
+		if c := t[i]; c == '#' || c <= ' ' || c >= 0x7f {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // inlineText: text of at most 2,000 characters whose only control

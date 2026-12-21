@@ -37,21 +37,31 @@ func TestUI(t *testing.T) {
 	}
 	p.lastID()
 	port := freePort(t)
-	p.pxOK("ui", "--port", fmt.Sprint(port))
+	// A token from before the header: it went out in a cookie, so it is replaced once.
+	os.WriteFile(filepath.Join(p.home, "ui.json"), []byte(fmt.Sprintf(`{"port":%d,"token":"legacy"}`, port)), 0600)
+	out := p.pxOK("ui", "--port", fmt.Sprint(port))
 	t.Cleanup(func() { p.px("ui", "stop") })
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-	var cfg uiCfg
-	b, _ := os.ReadFile(filepath.Join(p.home, "ui.json"))
-	json.Unmarshal(b, &cfg)
-	if cfg.Token == "" {
-		t.Fatal("ui.json has no token")
+	readCfg := func() (cfg uiCfg) {
+		b, _ := os.ReadFile(filepath.Join(p.home, "ui.json"))
+		json.Unmarshal(b, &cfg)
+		return cfg
+	}
+	cfg := readCfg()
+	if cfg.Token == "" || cfg.Token == "legacy" || cfg.Auth != "header" || !strings.Contains(out, base+"/?token="+cfg.Token) {
+		t.Fatalf("token not rotated: %+v, px ui printed %q", cfg, out)
+	}
+	p.pxOK("ui", "stop")
+	p.pxOK("ui", "--port", fmt.Sprint(port))
+	if c := readCfg(); c.Token != cfg.Token {
+		t.Fatalf("the token changed on restart: %+v", c)
 	}
 	if resp, err := http.Get(base + "/api/requests?target=t"); err != nil || resp.StatusCode != 401 {
 		t.Fatalf("no token: %v %v", resp, err)
 	}
 	get := func(path string) map[string]any {
 		req, _ := http.NewRequest("GET", base+path, nil)
-		req.AddCookie(&http.Cookie{Name: "px_ui", Value: cfg.Token})
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -64,10 +74,18 @@ func TestUI(t *testing.T) {
 	if rows := get("/api/requests?target=t")["rows"].([]any); len(rows) != 3 {
 		t.Fatalf("want 2 rows, got %d", len(rows))
 	}
-	// The page link sets the cookie and redirects without the token.
+	// The page link loads the page and sets no cookie: cookies ignore the
+	// port, so every server on 127.0.0.1 would get it. The page keeps the
+	// token in localStorage and sends it in a header.
 	nr := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if resp, err := nr.Get(base + "/?token=" + cfg.Token); err != nil || resp.StatusCode != 302 || len(resp.Cookies()) != 1 || resp.Header.Get("Location") != "/" {
+	if resp, err := nr.Get(base + "/?token=" + cfg.Token); err != nil || resp.StatusCode != 200 || len(resp.Cookies()) != 0 {
 		t.Fatalf("token link: %v %v", resp, err)
+	}
+	// The old cookie no longer works, and is cleared.
+	req, _ := http.NewRequest("GET", base+"/api/targets", nil)
+	req.AddCookie(&http.Cookie{Name: "px_ui", Value: cfg.Token})
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 401 || len(resp.Cookies()) != 1 || resp.Cookies()[0].MaxAge >= 0 {
+		t.Fatalf("old cookie: %v %v", resp, err)
 	}
 	// A body over 1 MB is cut, and its size is the wire size.
 	big := get("/api/requests?target=t&path=/big")["rows"].([]any)[0].(map[string]any)["id"]
@@ -101,7 +119,7 @@ func TestUI(t *testing.T) {
 	if err != nil || resp.StatusCode != 405 {
 		t.Fatalf("POST: %v %v", resp, err)
 	}
-	req, _ := http.NewRequest("GET", base+"/", nil)
+	req, _ = http.NewRequest("GET", base+"/", nil)
 	req.Host = "evil.example"
 	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 400 {
 		t.Fatalf("bad Host: %v %v", resp, err)

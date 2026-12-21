@@ -1,0 +1,298 @@
+package main
+
+import (
+	"database/sql"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+// testStore opens a store in a new folder with its writer.
+func testStore(t *testing.T, dir string) (*sql.DB, *writer) {
+	t.Helper()
+	for _, d := range []string{"tmp", "bodies"} {
+		os.MkdirAll(filepath.Join(dir, d), 0700)
+	}
+	db, err := openWrite(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverStore(db, dir); err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWriter(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, w
+}
+
+// count runs a query the way px ls does and counts the rows.
+func count(t *testing.T, dir string, f *filters) int {
+	t.Helper()
+	w, err := f.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openRead(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	n := 0
+	if err := scan(db, dir, f, w, false, 0, 0, func(*row) bool { n++; return true }); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Regex filters register no SQLite function at runtime: px ui builds new
+// patterns on every request while other requests open connections, which
+// crashed it with a concurrent map iteration and write in the driver.
+func TestRegexFiltersConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	db, w := testStore(t, dir)
+	for _, l := range []string{"alice", "bob"} {
+		id := w.begin(&row{start: time.Now().UnixMilli(), host: "h", method: "GET", path: "/" + l, query: "q=" + l, label: l}, "")
+		w.respond(id, 200, "", 0, "text/plain", "", "http")
+		w.finish(row{id: id, state: "done"}, "", nil)
+	}
+	w.close()
+	db.Close()
+	for _, c := range []struct {
+		f    filters
+		want int
+	}{
+		{filters{label: "alice"}, 1},
+		{filters{method: "get", status: "2..", ct: "TEXT"}, 2},
+		{filters{path: `q=bob$`}, 1},
+		{filters{notPath: "alice"}, 1},
+		{filters{label: "al"}, 0},
+		{filters{label: "alice", since: "1h"}, 1},
+	} {
+		if n := count(t, dir, &c.f); n != c.want {
+			t.Errorf("%+v: %d rows, want %d", c.f, n, c.want)
+		}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for g := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 40 {
+				f := &filters{label: fmt.Sprintf("alice|g%di%d", g, i)}
+				wh, err := f.build()
+				if err != nil {
+					errs <- err
+					return
+				}
+				rdb, err := openRead(dir)
+				if err != nil {
+					errs <- err
+					return
+				}
+				n := 0
+				err = scan(rdb, dir, f, wh, false, 0, 0, func(*row) bool { n++; return true })
+				rdb.Close()
+				if err != nil || n != 1 {
+					errs <- fmt.Errorf("%s: %d rows, %v", f.label, n, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	n := 0
+	reCache.Range(func(_, _ any) bool { n++; return true })
+	if n > 256 {
+		t.Errorf("%d patterns cached", n)
+	}
+}
+
+// Body filters search the stored bytes of a body that doesn't decode, as
+// px show shows them, instead of panicking.
+func TestBodyFilterUndecodable(t *testing.T) {
+	dir := t.TempDir()
+	db, w := testStore(t, dir)
+	for i, c := range []struct{ cenc, body string }{
+		{"aws-chunked", "plain needle"},
+		{"gzip", "labelled gzip, not gzip: needle"},
+		{"br", "labelled br, not br: needle"},
+		{"", "identity needle"},
+		{"gzip", "no match here"},
+	} {
+		id := w.begin(&row{host: "h", method: "POST", path: "/x"}, "Content-Encoding: "+c.cenc+"\n")
+		w.respond(id, 200, "Content-Type: text/plain\n", 0, "text/plain", c.cenc, "http")
+		p := filepath.Join(dir, "tmp", fmt.Sprintf("b%d", i))
+		os.WriteFile(p, []byte(c.body), 0600)
+		hash, n, err := hashFile(p)
+		if err == nil {
+			err = storeBody(dir, p, hash)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.finish(row{id: id, state: "done", reqHash: hash, reqLen: n, respHash: hash, respLen: n}, "", nil)
+	}
+	w.close()
+	db.Close()
+	for _, c := range []struct {
+		f    filters
+		want int
+	}{
+		{filters{resp: "needle"}, 4},
+		{filters{req: "needle"}, 4},
+		{filters{resp: "nothing-at-all"}, 0},
+		{filters{req: "not gzip"}, 1},
+	} {
+		if n := count(t, dir, &c.f); n != c.want {
+			t.Errorf("%+v: %d rows, want %d", c.f, n, c.want)
+		}
+	}
+}
+
+// pruneTarget adds target t in a new PX_HOME and returns a func that runs
+// px prune on it.
+func pruneTarget(t *testing.T) func(args ...string) {
+	t.Setenv("PX_HOME", t.TempDir())
+	t.Setenv("PX_TARGET", "t")
+	if err := setupTarget(flag.NewFlagSet("target", flag.ContinueOnError))([]string{"add", "t"}); err != nil {
+		t.Fatal(err)
+	}
+	return func(args ...string) {
+		t.Helper()
+		fs := flag.NewFlagSet("prune", flag.ContinueOnError)
+		run := setupPrune(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(nil); err != nil {
+			t.Fatalf("prune %v: %v", args, err)
+		}
+	}
+}
+
+// Prune works on a target px never opened: no bodies/ means no body files.
+func TestPruneFreshTarget(t *testing.T) {
+	prune := pruneTarget(t)
+	prune("--before", "7d", "--dry-run")
+	prune("--before", "7d")
+}
+
+// Ids and seq go on past the highest ever handed out after px prune removes
+// the newest rows, so --after-id, the UI's live list and exports/ID.body
+// never name two requests.
+func TestIDsAfterPrune(t *testing.T) {
+	prune := pruneTarget(t)
+	dir := targetDir("t")
+	db, w := testStore(t, dir)
+	for i := 1; i <= 5; i++ {
+		id := w.begin(&row{host: "h", method: "GET", path: fmt.Sprintf("/%d", i)}, "")
+		w.finish(row{id: id, state: "done"}, "", nil)
+	}
+	w.close()
+	db.Close()
+	prune("--path", "^/[45]$", "--dry-run")
+	prune("--path", "^/[45]$")
+	db, w = testStore(t, dir)
+	id := w.begin(&row{host: "h", method: "GET", path: "/new"}, "")
+	w.finish(row{id: id, state: "done"}, "", nil)
+	w.close()
+	var seq int64
+	db.QueryRow("SELECT seq FROM requests WHERE id=?", id).Scan(&seq)
+	db.Close()
+	if id != 6 || seq != 6 {
+		t.Errorf("after pruning ids 4 and 5: id %d seq %d, want 6 and 6", id, seq)
+	}
+	// A second prune of the newest keeps the higher mark.
+	prune("--path", "^/new$")
+	db, w = testStore(t, dir)
+	if id := w.begin(&row{host: "h"}, ""); id != 7 {
+		t.Errorf("after pruning id 6: id %d, want 7", id)
+	}
+	w.close()
+	db.Close()
+}
+
+// waitGoroutines waits for the goroutine count to fall to at most n.
+func waitGoroutines(t *testing.T, n int) {
+	t.Helper()
+	for i := 0; i < 100 && runtime.NumGoroutine() > n; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > n {
+		t.Errorf("%d goroutines, want at most %d", got, n)
+	}
+}
+
+// close ends the writer's loop, so a writer per failed open doesn't stay.
+func TestWriterCloseEndsLoop(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openWrite(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := runtime.NumGoroutine()
+	for range 50 {
+		w, err := newWriter(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.close()
+		w.close() // a second close returns
+	}
+	waitGoroutines(t, base+2)
+}
+
+// A target whose mirror can't be created fails to open without leaking its
+// writer, and px tries it again only after openRetry.
+func TestBrokenTargetRetry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PX_HOME", home)
+	if err := setupTarget(flag.NewFlagSet("target", flag.ContinueOnError))([]string{"add", "bad"}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, "file")
+	os.WriteFile(file, nil, 0600)
+	os.WriteFile(filepath.Join(targetDir("bad"), "target.json"), []byte(`{"mirror": "`+file+`/static"}`), 0600)
+	rg := newRegistry(false)
+	defer rg.closeAll()
+	base := runtime.NumGoroutine()
+	if _, err := rg.get("bad"); err == nil {
+		t.Fatal("a mirror under a file opened")
+	}
+	o := rg.open["bad"]
+	for range 20 {
+		if _, err := rg.get("bad"); err == nil {
+			t.Fatal("opened")
+		}
+	}
+	if rg.open["bad"] != o {
+		t.Error("the target was opened again before openRetry")
+	}
+	for range 20 {
+		rg.open["bad"].retry = time.Time{} // due now
+		if _, err := rg.get("bad"); err == nil {
+			t.Fatal("opened")
+		}
+	}
+	if rg.open["bad"] == o {
+		t.Error("the target wasn't opened again after openRetry")
+	}
+	waitGoroutines(t, base+2)
+	// A name with no folder isn't remembered, so px target add takes effect at once.
+	if _, err := rg.get("nope"); err == nil || rg.open["nope"] != nil {
+		t.Errorf("no target: %v %v", err, rg.open["nope"])
+	}
+}

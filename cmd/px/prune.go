@@ -1,12 +1,12 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 const pruneHelp = `px prune (--before T | filters) [--dry-run]
@@ -62,7 +62,7 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 			return err
 		}
 		defer lf.Close()
-		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		if lockEx(lf) != nil {
 			return usage("px is running: px stop, prune, then px start (px stop stops every target)")
 		}
 		// The file names the last daemon's pid, which px stop would signal.
@@ -96,6 +96,14 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 			}
 		}
 		ins.Close()
+		// The highest id and seq stay in meta, so px never hands them out again:
+		// --after-id, the UI's live list and exports/ID.body rely on that.
+		for _, c := range []string{"id", "seq"} {
+			if _, err := tx.Exec("INSERT INTO meta(k,v) SELECT 'max_" + c + "', COALESCE(MAX(" + c + "),0) FROM requests WHERE true" +
+				" ON CONFLICT(k) DO UPDATE SET v=max(v, excluded.v)"); err != nil {
+				return err
+			}
+		}
 		var n [4]int64
 		for i, q := range []string{
 			"DELETE FROM requests WHERE id IN (SELECT id FROM del)",
@@ -128,7 +136,11 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		used := next()
 		var unused []string
 		var freed int64
-		err = filepath.WalkDir(filepath.Join(tg.dir, "bodies"), func(p string, d fs.DirEntry, err error) error {
+		bodies := filepath.Join(tg.dir, "bodies")
+		err = filepath.WalkDir(bodies, func(p string, d fs.DirEntry, err error) error {
+			if p == bodies && errors.Is(err, fs.ErrNotExist) { // px never opened the target: no body files
+				return nil
+			}
 			if err != nil || d.IsDir() {
 				return err
 			}

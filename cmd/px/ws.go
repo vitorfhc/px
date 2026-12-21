@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -48,20 +49,70 @@ func (p *proxy) relay(w http.ResponseWriter, r *http.Request, tg *target, resp *
 		out.infl = &inflater{noTakeover: strings.Contains(ext, "client_no_context_takeover")}
 		in.infl = &inflater{noTakeover: strings.Contains(ext, "server_no_context_takeover")}
 	}
-	done := make(chan struct{}, 2)
-	go func() {
-		io.Copy(up, io.TeeReader(brw.Reader, out))
-		done <- struct{}{}
-	}()
-	go func() {
-		io.Copy(conn, io.TeeReader(up, in))
-		done <- struct{}{}
-	}()
-	<-done
-	conn.Close()
-	up.Close()
-	<-done
+	// A side that ends cleanly half-closes the other side's write, as TCP
+	// does, and the other direction carries on: a client may send its last
+	// frame, shut down its write and read the reply. Both close once the other
+	// direction ends too, or goes quiet for wsDrain, or a half-close fails.
+	var last atomic.Int64
+	done := make(chan bool, 2)
+	pipe := func(dst io.Writer, src io.Reader, frames io.Writer) {
+		_, err := io.Copy(dst, io.TeeReader(activity{src, &last}, frames))
+		done <- err == nil && closeWrite(dst)
+	}
+	go pipe(up, brw.Reader, out)
+	go pipe(conn, up, in)
+	if <-done {
+		last.Store(time.Now().UnixNano())
+		tick := time.NewTicker(wsDrain / 4)
+	drain:
+		for {
+			select {
+			case <-done:
+				break drain
+			case <-tick.C:
+				if time.Since(time.Unix(0, last.Load())) > wsDrain {
+					conn.Close()
+					up.Close()
+				}
+			}
+		}
+		tick.Stop()
+		conn.Close()
+		up.Close()
+	} else {
+		conn.Close()
+		up.Close()
+		<-done
+	}
 	end("")
+}
+
+// wsDrain is how long a half-closed WebSocket may stay quiet before px closes
+// it, so a peer that died without a FIN can't hold the relay open.
+var wsDrain = 30 * time.Second
+
+// activity notes when its reader last returned bytes.
+type activity struct {
+	r    io.Reader
+	last *atomic.Int64
+}
+
+func (a activity) Read(b []byte) (int, error) {
+	n, err := a.r.Read(b)
+	if n > 0 {
+		a.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// closeWrite shuts the write side of a relay end: TCP sends FIN, TLS a
+// close_notify, and the 101 body passes it to its conn.
+func closeWrite(w io.Writer) bool {
+	if c, ok := w.(*bufConn); ok {
+		w = c.Conn
+	}
+	c, ok := w.(interface{ CloseWrite() error })
+	return ok && c.CloseWrite() == nil
 }
 
 type wsRec struct {
@@ -369,7 +420,7 @@ func showWS(db *sql.DB, dir string, r *row, max int) error {
 				return err
 			}
 		case op == 8 && len(payload) >= 2:
-			add(fmt.Sprintf("%d %s", binary.BigEndian.Uint16(payload), payload[2:]))
+			add(fmt.Sprintf("%d %s", binary.BigEndian.Uint16(payload), closeReason(payload[2:])))
 		case isText(payload):
 			add(escapeLine(string(payload)))
 		default:
@@ -392,6 +443,22 @@ func showWS(db *sql.DB, dir string, r *row, max int) error {
 }
 
 var escapeLine = strings.NewReplacer("\n", `\n`, "\r", `\r`).Replace
+
+// closeReason keeps a close frame's reason on its line, like text payloads,
+// with bytes that aren't UTF-8 as \xNN.
+func closeReason(b []byte) string {
+	var s strings.Builder
+	for len(b) > 0 {
+		r, n := utf8.DecodeRune(b)
+		if r == utf8.RuneError && n == 1 {
+			fmt.Fprintf(&s, `\x%02x`, b[0])
+		} else {
+			s.Write(b[:n])
+		}
+		b = b[n:]
+	}
+	return escapeLine(s.String())
+}
 
 // streamText adds a stored payload as text, a chunk at a time, or a binary
 // summary when its first 8 KB aren't text.

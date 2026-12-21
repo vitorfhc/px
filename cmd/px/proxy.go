@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,11 +55,27 @@ type tunnel struct {
 	scheme  string
 	host    string
 	port    int
+	proxied bool // one absolute-form request to px itself, not a tunnel
 	tr      http.RoundTripper
-	dialErr error
+	re      *redial // set when the handshake's dial failed
 
-	mu    sync.Mutex
-	first net.Conn // the upstream conn from the handshake, used once
+	mu     sync.Mutex
+	first  net.Conn // the upstream conn from the handshake, used once
+	orig   net.Conn // first, kept to know it again
+	closed bool
+}
+
+// redial is a tunnel whose handshake dial failed. Each request dials again,
+// so a host that comes back is reached in the same tunnel; a failure under a
+// second old is shared, so requests at once to a dead host cost one dial.
+type redial struct {
+	sni  string
+	next []string // offered to the server: the protocol the client got
+	h2   bool
+
+	mu  sync.Mutex // held while dialing
+	err error
+	at  time.Time
 }
 
 func (t *tunnel) takeFirst() net.Conn {
@@ -68,11 +86,21 @@ func (t *tunnel) takeFirst() net.Conn {
 	return c
 }
 
+func (t *tunnel) isFirst(c net.Conn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return c != nil && c == t.orig
+}
+
 func (t *tunnel) close() {
-	if c := t.takeFirst(); c != nil {
+	t.mu.Lock()
+	c, tr := t.first, t.tr
+	t.first, t.closed = nil, true
+	t.mu.Unlock()
+	if c != nil {
 		c.Close()
 	}
-	if tr, ok := t.tr.(*http.Transport); ok {
+	if tr, ok := tr.(*http.Transport); ok {
 		tr.CloseIdleConnections()
 	}
 }
@@ -95,10 +123,11 @@ func newProxy(port int, ca *authority, rg *registry) *proxy {
 		inner:   &chanListener{ch: make(chan net.Conn), done: make(chan struct{})},
 		flights: map[flight]time.Time{}}
 	p.plain = &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		MaxIdleConnsPerHost: 64,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, CipherSuites: allSuites},
+		Proxy:                 nil,
+		DisableCompression:    true,
+		MaxIdleConnsPerHost:   64,
+		ExpectContinueTimeout: expectWait,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, CipherSuites: allSuites},
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			h, _, _ := net.SplitHostPort(addr)
 			return p.dial(ctx, addr, h)
@@ -108,9 +137,10 @@ func newProxy(port int, ca *authority, rg *registry) *proxy {
 	protos.SetHTTP1(true)
 	protos.SetHTTP2(true)
 	p.srv = &http.Server{
-		Handler:   p,
-		Protocols: &protos,
-		ErrorLog:  log.New(io.Discard, "", 0),
+		Handler:                      p,
+		Protocols:                    &protos,
+		DisableGeneralOptionsHandler: true, // OPTIONS * goes upstream like any request
+		ErrorLog:                     log.New(io.Discard, "", 0),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if t, ok := p.conns.Load(c); ok {
 				return context.WithValue(ctx, tunnelKey{}, t)
@@ -208,7 +238,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		def = 443
 	}
 	host, port := splitHostPort(r.URL.Host, def)
-	p.forward(w, r, &tunnel{tg: tg, label: label, scheme: r.URL.Scheme, host: host, port: port, tr: p.plain})
+	p.forward(w, r, &tunnel{tg: tg, label: label, scheme: r.URL.Scheme, host: host, port: port, proxied: true, tr: p.plain})
 }
 
 // direct answers requests to px's own port: GET / says this is px, and
@@ -279,7 +309,16 @@ func (p *proxy) auth(w http.ResponseWriter, r *http.Request) (*target, string, b
 		auth = "Proxy-Authenticate: Basic realm=\"px\"\r\n"
 	}
 	fmt.Fprintf(brw, "HTTP/1.1 %d %s\r\n%sContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", code, hint, auth, len(body), body)
-	brw.Flush()
+	if brw.Flush() != nil {
+		return nil, "", false
+	}
+	// Closing with the request body unread sends a reset, which can reach the
+	// client before the hint: end the write side, then read what still comes.
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	}
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	io.CopyN(io.Discard, brw, 64<<20)
 	return nil, "", false
 }
 
@@ -350,13 +389,21 @@ func (p *proxy) mitm(t *tunnel, h *tls.ClientHelloInfo) (*tls.Config, error) {
 	defer cancel()
 	uc, err := p.dialTLS(ctx, net.JoinHostPort(t.host, strconv.Itoa(t.port)), t.host, sni, h.SupportedProtos)
 	if err != nil {
-		// Finish as http/1.1 and answer each request with a 502, so dead hosts stay in history.
-		t.dialErr = err
-		cfg.NextProtos = []string{"http/1.1"}
+		// Finish the handshake and answer with 502s, so dead hosts stay in
+		// history: as http/1.1, or h2 for a client that offers only h2.
+		proto := "http/1.1"
+		if !slices.Contains(h.SupportedProtos, proto) && slices.Contains(h.SupportedProtos, "h2") {
+			proto = "h2"
+		}
+		t.re = &redial{sni: sni, h2: proto == "h2", err: err, at: time.Now()}
+		if len(h.SupportedProtos) > 0 {
+			t.re.next = []string{proto}
+		}
+		cfg.NextProtos = []string{proto}
 		return cfg, nil
 	}
 	chosen := uc.ConnectionState().NegotiatedProtocol
-	t.first = uc
+	t.first, t.orig = uc, uc
 	t.tr = p.tunnelTransport(t, sni, chosen)
 	if chosen != "" {
 		cfg.NextProtos = []string{chosen}
@@ -378,17 +425,72 @@ func (p *proxy) tunnelTransport(t *tunnel, sni, chosen string) *http.Transport {
 		protos.SetHTTP1(true)
 	}
 	return &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		Protocols:           &protos,
-		MaxIdleConnsPerHost: 64,
+		Proxy:                 nil,
+		DisableCompression:    true,
+		Protocols:             &protos,
+		MaxIdleConnsPerHost:   64,
+		ExpectContinueTimeout: expectWait,
 		DialTLSContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			if c := t.takeFirst(); c != nil {
-				return c, nil
+				if chosen == "h2" || !closedIdle(c) {
+					return c, nil
+				}
+				c.Close() // the server closed it while the client was idle: dial anew
 			}
 			return p.dialTLS(ctx, addr, t.host, sni, next)
 		},
 	}
+}
+
+// closedIdle reports whether the server has closed an h1 conn that sat idle
+// since the handshake: a read that would block means it is open. Only for
+// h1, where a server sends nothing before a request (h2 sends SETTINGS);
+// crypto/tls handles a TLS 1.3 session ticket inside Read, and a read timeout
+// leaves the conn usable.
+func closedIdle(c net.Conn) bool {
+	c.SetReadDeadline(time.Now().Add(time.Millisecond))
+	var b [1]byte
+	n, err := c.Read(b[:])
+	c.SetReadDeadline(time.Time{})
+	var ne net.Error
+	return n > 0 || !errors.As(err, &ne) || !ne.Timeout()
+}
+
+// redial returns the transport of a tunnel whose handshake dial failed,
+// dialing again unless the last try failed under a second ago.
+func (p *proxy) redial(t *tunnel) (http.RoundTripper, error) {
+	re := t.re
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	t.mu.Lock()
+	tr := t.tr
+	t.mu.Unlock()
+	if tr != nil {
+		return tr, nil
+	}
+	if time.Since(re.at) < time.Second {
+		return nil, re.err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	uc, err := p.dialTLS(ctx, net.JoinHostPort(t.host, strconv.Itoa(t.port)), t.host, re.sni, re.next)
+	if err == nil && re.h2 && uc.ConnectionState().NegotiatedProtocol != "h2" {
+		uc.Close()
+		err = errors.New("the server doesn't offer h2, the client's protocol")
+	}
+	if err != nil {
+		re.err, re.at = err, time.Now()
+		return nil, err
+	}
+	tr = p.tunnelTransport(t, re.sni, uc.ConnectionState().NegotiatedProtocol)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		uc.Close()
+		return nil, errors.New("the client closed the tunnel")
+	}
+	t.first, t.orig, t.tr = uc, uc, tr
+	return tr, nil
 }
 
 func (p *proxy) dialTLS(ctx context.Context, addr, host, sni string, protos []string) (*tls.Conn, error) {
@@ -414,7 +516,7 @@ func (p *proxy) dial(ctx context.Context, addr, host string) (net.Conn, error) {
 		h, _, _ := net.SplitHostPort(address)
 		ip := net.ParseIP(h)
 		if !local && ip != nil && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-			return fmt.Errorf("px refuses %s for host %s: loopback and link-local need the literal host", h, host)
+			return fmt.Errorf("px refuses %s for host %s: loopback, link-local and unspecified addresses are reached only as localhost, 127.0.0.1 or ::1", h, host)
 		}
 		return nil
 	}}
@@ -485,26 +587,71 @@ func (p *proxy) untrack(f flight) bool {
 }
 
 // teeBody copies the request body into its sink as the upstream reads it.
+// Its Close leaves the client's body open (Go's server closes that), so px
+// can still resend the request or read the rest into the record.
 type teeBody struct {
-	r    io.ReadCloser
-	s    *sink
-	once sync.Once
-	done chan struct{}
+	r       io.Reader
+	s       *sink
+	gate    func() error // run before the first read
+	mu      sync.Mutex   // held while reading
+	n       int64
+	stopped atomic.Bool
+	once    sync.Once
+	done    chan struct{}
 }
 
+var errTaken = errors.New("px took the request body back")
+
 func (t *teeBody) Read(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped.Load() {
+		t.Close()
+		return 0, errTaken
+	}
+	if g := t.gate; g != nil {
+		t.gate = nil
+		if err := g(); err != nil {
+			t.stopped.Store(true)
+			t.Close()
+			return 0, err
+		}
+	}
 	n, err := t.r.Read(b)
+	t.n += int64(n)
 	t.s.write(b[:n])
 	if err != nil {
-		t.once.Do(func() { close(t.done) })
+		t.Close()
 	}
 	return n, err
 }
 
 func (t *teeBody) Close() error {
 	t.once.Do(func() { close(t.done) })
-	return t.r.Close()
+	return nil
 }
+
+// stop keeps the transport from reading on. Unless a read is in progress, it
+// returns holding the lock, with the bytes read so far; the caller unlocks.
+func (t *teeBody) stop() (int64, bool) {
+	t.stopped.Store(true)
+	if !t.mu.TryLock() {
+		return 0, false
+	}
+	return t.n, true
+}
+
+// sinkWriter writes into a sink.
+type sinkWriter struct{ s *sink }
+
+func (w sinkWriter) Write(b []byte) (int, error) {
+	w.s.write(b)
+	return len(b), nil
+}
+
+const expectWait = time.Second // ExpectContinueTimeout
+
+var errNoContinue = errors.New("px: the server answered without 100 Continue")
 
 func isSSE(ct string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/event-stream")
@@ -515,9 +662,10 @@ func isSSE(ct string) bool {
 func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	start := time.Now()
 	path, query, hasQuery := splitTarget(r.RequestURI)
+	authority := net.JoinHostPort(t.host, strconv.Itoa(t.port))
 	host := r.Host
 	if host == "" {
-		host = t.host
+		host = authority // HTTP/1.0 without Host
 	}
 	hdr := r.Header.Clone()
 	for k := range hdr {
@@ -539,9 +687,50 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 
 	reqSink := &sink{path: tg.tmp(id, ".req.part")}
 	respSink := &sink{path: tg.tmp(id, ".part")}
+	rc := http.NewResponseController(w)
+
+	// Go's server sends 100 Continue as soon as the body is read (on h2 it
+	// also drops the Expect header), so for HTTP/1.1 px holds the body back
+	// until the server's 100. mu guards this state and the 1xx writes to w,
+	// which come from the transport's goroutines.
+	expect := r.ProtoMajor == 1 && r.ProtoMinor >= 1 && strings.Contains(strings.ToLower(r.Header.Get("Expect")), "100-continue")
+	var mu sync.Mutex
+	var waited time.Time
+	var got100, sent100, reading, final bool
+	respDone := make(chan struct{})
+	doneResp := sync.OnceFunc(func() { close(respDone) })
+	// gate runs before the transport first reads an Expect body. Go's
+	// transport also sends the body after a final response without 100
+	// Continue, to keep its conn, but the client never agreed to send it:
+	// that read fails, once the response is relayed.
+	gate := func() error {
+		mu.Lock()
+		ok := got100 || time.Since(waited) >= expectWait
+		reading = reading || ok
+		mu.Unlock()
+		if ok {
+			return nil
+		}
+		<-respDone
+		return errNoContinue
+	}
 	var tee *teeBody
+	newBody := func() io.ReadCloser {
+		if r.ContentLength == 0 {
+			return http.NoBody
+		}
+		tee = &teeBody{r: r.Body, s: reqSink, done: make(chan struct{})}
+		if expect {
+			tee.gate = gate
+		}
+		return tee
+	}
+	body := newBody()
+	sent := false // the transport had the body
+
 	end := func(times string) {
-		if tee != nil {
+		doneResp()
+		if tee != nil && sent {
 			select {
 			case <-tee.done:
 			case <-time.After(time.Second):
@@ -561,58 +750,164 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 			}
 		})
 	}
+	// rest reads what the upstream didn't take of the body into the record,
+	// so a failed request keeps all the client sent: for 2 s and 64 MB at
+	// most, so a slow or endless body can't hold back the 502. A client
+	// still waiting for 100 Continue isn't asked for its body.
+	rest := func() {
+		if tee == nil {
+			return
+		}
+		if sent {
+			select {
+			case <-tee.done: // the transport is done with it
+			case <-time.After(time.Second):
+			}
+		}
+		n, ok := tee.stop()
+		if !ok {
+			return
+		}
+		defer tee.mu.Unlock()
+		tee.Close()
+		mu.Lock()
+		ask := expect && n == 0 && !sent100
+		mu.Unlock()
+		if ask {
+			return
+		}
+		rc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		io.Copy(sinkWriter{reqSink}, io.LimitReader(r.Body, 64<<20))
+		rc.SetReadDeadline(time.Time{})
+	}
 	fail := func(err error) {
 		if r.Context().Err() != nil {
 			rec.state = "aborted"
 		} else {
+			rest()
 			rec.state, rec.err = "error", err.Error()
-			msg := "px: " + err.Error() + "\n"
-			tg.w.respond(id, http.StatusBadGateway, "Content-Type: text/plain; charset=utf-8\n", time.Since(start).Milliseconds(), "text/plain; charset=utf-8", "", "http")
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			h := w.Header()
+			h.Set("Content-Type", "text/plain; charset=utf-8")
+			tg.w.respond(id, http.StatusBadGateway, headerText("", h), time.Since(start).Milliseconds(), "text/plain; charset=utf-8", "", "http")
 			w.WriteHeader(http.StatusBadGateway)
-			io.WriteString(w, msg)
+			io.WriteString(w, "px: "+err.Error()+"\n")
 		}
 		end("")
 	}
-	if t.dialErr != nil {
-		fail(t.dialErr)
-		return
+	tr := t.tr
+	if t.re != nil {
+		var err error
+		if tr, err = p.redial(t); err != nil {
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close") // the client's next try dials anew
+			}
+			fail(err)
+			return
+		}
 	}
 
-	rc := http.NewResponseController(w)
 	if r.ProtoMajor == 1 {
 		rc.EnableFullDuplex()
 	}
-	var body io.ReadCloser = http.NoBody
-	if r.ContentLength != 0 {
-		tee = &teeBody{r: r.Body, s: reqSink, done: make(chan struct{})}
-		body = tee
-	}
-	authority := net.JoinHostPort(t.host, strconv.Itoa(t.port))
 	u := &url.URL{Scheme: t.scheme, Host: authority, Opaque: path, RawQuery: query, ForceQuery: hasQuery && query == ""}
-	if strings.HasPrefix(path, "//") {
-		u.Opaque = "//" + host + path // a bare "//x" would read as an authority
+	switch {
+	case r.URL.IsAbs() && !t.proxied:
+		// Absolute form in a tunnel goes on as received. Go's server has
+		// already set Host from it, and dropped the Host header.
+		u.Opaque, u.RawQuery, u.ForceQuery = r.RequestURI, "", false
+	case strings.HasPrefix(path, "//"):
+		// Opaque "//x" reads as an authority. Path and RawPath send "//x"
+		// as-is when Go's escaping keeps it; anything else goes in absolute form.
+		if dec, err := url.PathUnescape(path); err == nil && (&url.URL{Path: dec, RawPath: path}).EscapedPath() == path {
+			u.Opaque, u.Path, u.RawPath = "", dec, path
+		} else {
+			u.Opaque = "//" + host + path
+		}
 	}
 	// h2 reports a request written once its frames are flushed; h1 reports it
 	// before the flush, so only h2's report proves the server has it.
-	var wrote atomic.Bool
-	trace := &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) { wrote.Store(i.Err == nil) }}
+	var wrote, onFirst, gotByte atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn:              func(i httptrace.GotConnInfo) { onFirst.Store(t.isFirst(i.Conn)) },
+		GotFirstResponseByte: func() { gotByte.Store(true) },
+		WroteRequest:         func(i httptrace.WroteRequestInfo) { wrote.Store(i.Err == nil) },
+		Wait100Continue: func() {
+			mu.Lock()
+			waited = time.Now()
+			mu.Unlock()
+		},
+		Got100Continue: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			got100 = true
+			if expect && !reading && !final {
+				// Before the body is read, so Go's server doesn't send its own.
+				w.WriteHeader(http.StatusContinue)
+				sent100 = true
+			}
+		},
+		Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+			mu.Lock()
+			defer mu.Unlock()
+			// 100 goes above. No 1xx to an HTTP/1.0 client, nor while Go's
+			// server may be writing its own 100 Continue.
+			if code == http.StatusContinue || code == http.StatusSwitchingProtocols || final ||
+				!r.ProtoAtLeast(1, 1) || expect && reading && !sent100 {
+				return nil
+			}
+			wh := w.Header()
+			for k, v := range h {
+				wh[k] = v
+			}
+			w.WriteHeader(code)
+			for k := range h {
+				delete(wh, k)
+			}
+			return nil
+		},
+	}
 	out := (&http.Request{Method: r.Method, URL: u, Header: hdr, Host: host, Body: body, ContentLength: r.ContentLength,
-		Proto: r.Proto, ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor}).WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		Trailer: r.Trailer, Proto: r.Proto, ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor}).WithContext(httptrace.WithClientTrace(r.Context(), trace))
 	if _, ok := hdr["User-Agent"]; !ok {
 		hdr["User-Agent"] = nil // keeps Go from adding its own
 	}
-	resp, err := t.tr.RoundTrip(out)
+	sent = true
+	resp, err := tr.RoundTrip(out)
+	idempotent := r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" || r.Method == "TRACE"
+	// The handshake's conn may have sat idle until the server closed it, and
+	// Go retries only on conns it reused: send once more, on a fresh conn, if
+	// nothing came back and px still has the whole request. As Go does, only a
+	// request that is idempotent or was never written: a server may have acted
+	// on a POST before the conn broke. (closedIdle catches most idle closes
+	// before anything is written.)
+	if err != nil && onFirst.Load() && !gotByte.Load() && (idempotent || !wrote.Load()) && r.Context().Err() == nil {
+		unread := tee == nil
+		if !unread {
+			n, ok := tee.stop()
+			if ok {
+				tee.mu.Unlock()
+			}
+			unread = ok && n == 0
+		}
+		if unread {
+			out = out.WithContext(out.Context()) // the failed try may still hold the old one
+			out.Body = newBody()
+			body = out.Body
+			resp, err = tr.RoundTrip(out)
+		}
+	}
 	// After a network change pooled conns can be dead while Go still holds
 	// them, and its h2 client doesn't retry the failed write. Resend a
 	// bodyless request if it is idempotent or was never written. Each failure
 	// closes its conn and the next pooled one may be dead too, so try a few.
-	idempotent := r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" || r.Method == "TRACE"
 	var oe *net.OpError
 	for i := 0; i < 6 && err != nil && body == http.NoBody && errors.As(err, &oe) && oe.Op == "write" &&
 		(idempotent || !wrote.Load()); i++ {
-		resp, err = t.tr.RoundTrip(out)
+		resp, err = tr.RoundTrip(out)
 	}
+	mu.Lock()
+	final = true // no 1xx after this
+	mu.Unlock()
 	if err != nil {
 		fail(err)
 		return

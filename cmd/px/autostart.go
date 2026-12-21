@@ -18,7 +18,9 @@ LaunchAgents on macOS (~/Library/LaunchAgents), systemd user units on Linux
 (~/.config/systemd/user, plus loginctl enable-linger so they start at boot
 without a login). macOS can't run a LaunchAgent before login. A clean px stop
 or px ui stop stays stopped until the next login. Runs the px binary that ran
-this command, with this PX_HOME. It never stops a px that is already running.
+this command, with this PX_HOME. It never stops a px that is already running,
+except that on macOS a loaded service whose file changed (another px binary
+or PX_HOME) is reloaded, which restarts it; it says so.
 
   on       write the two services and load them (safe to repeat)
   off      unload and delete them
@@ -105,11 +107,19 @@ func setupAutostart(fs *flag.FlagSet) func([]string) error {
 		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 			return usage("px autostart supports macOS and Linux only")
 		}
-		return autostart(args[0])
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if args[0] == "on" && (strings.HasPrefix(exe, os.TempDir()) || strings.Contains(exe, "go-build")) {
+			return usage("px is running from a temporary path (%s): install it first, e.g. go install ./cmd/px", exe)
+		}
+		return autostart(args[0], exe, runtime.GOOS == "darwin")
 	}
 }
 
-func sh(name string, a ...string) error {
+// sh runs a command, its output in the error; tests replace it.
+var sh = func(name string, a ...string) error {
 	out, err := exec.Command(name, a...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(a, " "), err, strings.TrimSpace(string(out)))
@@ -117,15 +127,10 @@ func sh(name string, a ...string) error {
 	return nil
 }
 
-func autostart(cmd string) error {
-	darwin := runtime.GOOS == "darwin"
+func autostart(cmd, exe string, darwin bool) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if cmd == "on" && (strings.HasPrefix(exe, os.TempDir()) || strings.Contains(exe, "go-build")) {
-		return usage("px is running from a temporary path (%s): install it first, e.g. go install ./cmd/px", exe)
+	if _, err := os.UserHomeDir(); err != nil {
+		return usage("can't find your home folder for the service files (%v): set HOME", err)
 	}
 	for _, s := range services {
 		path := unitPath(s)
@@ -141,15 +146,29 @@ func autostart(cmd string) error {
 			if darwin {
 				body = plist(s, exe, home())
 			}
-			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-				return err
+			old, _ := os.ReadFile(path)
+			changed := string(old) != body
+			if changed {
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+					return err
+				}
 			}
-			if err := os.WriteFile(path, []byte(body), 0644); err != nil {
-				return err
-			}
+			var err error
 			if darwin {
-				sh("launchctl", "bootout", domain+"/dev."+s.name) // reload if already loaded
-				err = sh("launchctl", "bootstrap", domain, path)
+				// bootout stops the service's px, so a loaded service is
+				// reloaded only when its file changed.
+				label := domain + "/dev." + s.name
+				switch {
+				case sh("launchctl", "print", label) != nil:
+					err = sh("launchctl", "bootstrap", domain, path)
+				case changed:
+					note("service %s changed: reloading it restarts it, and requests in flight end as aborted", s.name)
+					sh("launchctl", "bootout", label)
+					err = sh("launchctl", "bootstrap", domain, path)
+				}
 			} else {
 				sh("systemctl", "--user", "daemon-reload")
 				err = sh("systemctl", "--user", "enable", "--now", s.name+".service")
@@ -158,10 +177,9 @@ func autostart(cmd string) error {
 				return err
 			}
 			stdout.printf("on: %s (%s)\n", s.name, path)
-			if cmd == "on" && !darwin && s.name == services[len(services)-1].name {
-				if u := os.Getenv("USER"); sh("loginctl", "enable-linger", u) != nil {
-					note("could not enable linger: run `loginctl enable-linger %s` to start at boot without a login", u)
-				}
+			// With no user named, loginctl takes the caller.
+			if !darwin && s.name == services[len(services)-1].name && sh("loginctl", "enable-linger") != nil {
+				note("could not enable linger: run `loginctl enable-linger` to start at boot without a login")
 			}
 		case "off":
 			if darwin {

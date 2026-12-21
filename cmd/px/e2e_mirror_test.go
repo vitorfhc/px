@@ -185,14 +185,14 @@ func TestMirror(t *testing.T) {
 			}
 		}
 	}
-	info(host+"/a/b.js", "browser  script  "+site+"/  #")
-	info(host+"/chunk.js", "browser  script  "+site+"/app.mjs  #", "url: "+site+"/chunk.js?v=3")
-	info(xhost+"/sdk/loader.js", "browser  script  origin "+site+"  #")
+	info(host+"/a/b.js", "  browser  script  "+site+"/\n")
+	info(host+"/chunk.js", "  browser  script  "+site+"/app.mjs\n", "url: "+site+"/chunk.js?v=3")
+	info(xhost+"/sdk/loader.js", "  browser  script  origin "+site+"\n")
 	info(site+"/chunk.js?v=9", "file: "+host+"/chunk.js")
-	info(filepath.Join(dir, host, "app.mjs"), "loads (", "  "+host+"/chunk.js  #")
+	info(filepath.Join(dir, host, "app.mjs"), "loads (", "  "+host+"/chunk.js\n")
 	out := p.pxOK("static", "info", host+"/index.html")
 	for _, s := range []string{host + "/a/b.js", host + "/app.mjs", host + "/lazy.js", host + "/a.html"} {
-		if !strings.Contains(out, "  "+s+"  #") {
+		if !strings.Contains(out, "  "+s+"\n") {
 			t.Errorf("index.html loads lacks %s:\n%s", s, out)
 		}
 	}

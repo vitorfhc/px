@@ -164,8 +164,8 @@ request: 14  sha256 de881f39404627d3cd259e940eff48653cd58de1da9570097225e370a347
 versions (newest first; git show COMMIT:cdn.acme.local_4443/assets/app.js):
   387ac50  #14  2026-12-12 16:50:07
   7d24d14  #3  2026-12-12 16:49:23
-loaded by (label, Sec-Fetch-Dest, Referer; newest request):
-  chrome  script  origin https://app.acme.local:4443  #14
+loaded by (newest request, label, Sec-Fetch-Dest, Referer):
+  #14  chrome  script  origin https://app.acme.local:4443
 loads (mirrored files whose requests had this URL as Referer):
   none
 ```
@@ -243,8 +243,8 @@ next page load or within 30 seconds.
 One profile serves one target; give two profiles the same target and
 different labels to test two accounts side by side. Disable Caido's extension
 in a px profile, since both set Chrome's proxy. A changed target or label
-applies only after quitting Chrome (⌘Q) or opening `chrome://restart`, because
-Chrome caches proxy credentials.
+applies at the next request: the extension names the proxy host after them,
+so Chrome's cache of proxy credentials never sends the old pair.
 
 ## The web page
 
@@ -257,10 +257,13 @@ down, nothing moves and a "N new requests" pill offers the jump. Keys: `j`/`k`
 move, `1`/`2` switch request and response, `/` searches, `g` goes to the top.
 
 It reads the stores directly, so it works with px stopped, sends nothing and
-changes nothing, and needs no network. Because it shows every cookie px saw,
-it asks for a token: `px ui` prints a link with it, the page keeps it in a
-cookie, and it lives in `~/.px/ui.json` (mode 0600), so other users and
-programs on this machine can't read the traffic. Bodies are cut at 1 MB.
+changes nothing (Copy as cURL pipes a body too long to inline from
+`px body ID --req --raw`), and needs no network. Because it shows every cookie
+px saw, it asks for a token: `px ui` prints a link with it, and it lives in
+`~/.px/ui.json` (mode 0600), so other users and programs on this machine
+can't read the traffic. The page keeps the token in local storage for its own
+address and sends it in a header, not a cookie: the browser would send a
+cookie to every server on 127.0.0.1, whatever the port. Bodies are cut at 1 MB.
 After changing classes in `cmd/px/web`, run `scripts/tailwind.sh` (needs node)
 to rebuild `web/tailwind.css`.
 
