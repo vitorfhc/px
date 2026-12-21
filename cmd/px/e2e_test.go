@@ -530,6 +530,8 @@ func TestShowViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Read it all: closing early resets the h2 stream, and the row is aborted.
+	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	id := p.lastID()
 
