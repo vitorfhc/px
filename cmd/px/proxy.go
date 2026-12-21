@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -591,12 +593,26 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	if strings.HasPrefix(path, "//") {
 		u.Opaque = "//" + host + path // a bare "//x" would read as an authority
 	}
+	// h2 reports a request written once its frames are flushed; h1 reports it
+	// before the flush, so only h2's report proves the server has it.
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) { wrote.Store(i.Err == nil) }}
 	out := (&http.Request{Method: r.Method, URL: u, Header: hdr, Host: host, Body: body, ContentLength: r.ContentLength,
-		Proto: r.Proto, ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor}).WithContext(r.Context())
+		Proto: r.Proto, ProtoMajor: r.ProtoMajor, ProtoMinor: r.ProtoMinor}).WithContext(httptrace.WithClientTrace(r.Context(), trace))
 	if _, ok := hdr["User-Agent"]; !ok {
 		hdr["User-Agent"] = nil // keeps Go from adding its own
 	}
 	resp, err := t.tr.RoundTrip(out)
+	// After a network change pooled conns can be dead while Go still holds
+	// them, and its h2 client doesn't retry the failed write. Resend a
+	// bodyless request if it is idempotent or was never written. Each failure
+	// closes its conn and the next pooled one may be dead too, so try a few.
+	idempotent := r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" || r.Method == "TRACE"
+	var oe *net.OpError
+	for i := 0; i < 6 && err != nil && body == http.NoBody && errors.As(err, &oe) && oe.Op == "write" &&
+		(idempotent || !wrote.Load()); i++ {
+		resp, err = t.tr.RoundTrip(out)
+	}
 	if err != nil {
 		fail(err)
 		return
