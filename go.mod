@@ -1,4 +1,4 @@
-module px
+module github.com/vitorfhc/px
 
 go 1.27.4
 

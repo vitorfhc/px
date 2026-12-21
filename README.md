@@ -173,12 +173,18 @@ loads (mirrored files whose requests had this URL as Referer):
 ## Install
 
 ```sh
-git clone https://github.com/vitorfhc/px && cd px
-go install ./cmd/px          # needs Go 1.27; puts px in $(go env GOPATH)/bin
+go install github.com/vitorfhc/px/cmd/px@latest   # needs Go 1.27; puts px in $(go env GOPATH)/bin
 ```
 
-Keep `$(go env GOPATH)/bin` on your PATH, and keep the clone: each Chrome
-profile loads the extension from its `extension/` folder.
+Keep `$(go env GOPATH)/bin` on your PATH. Each Chrome profile loads the
+extension from a clone's `extension/` folder, and the agent skill lives there
+too, so keep a clone as well:
+
+```sh
+git clone https://github.com/vitorfhc/px
+```
+
+Inside the clone, `go install ./cmd/px` builds that checkout instead.
 
 Without Go, take the binary from the
 [latest release](https://github.com/vitorfhc/px/releases/latest) instead
