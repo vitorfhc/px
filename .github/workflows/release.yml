@@ -85,7 +85,7 @@ jobs:
           for t in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
             os="${t%/*}" arch="${t#*/}"
             mkdir -p "build/$os-$arch"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "build/$os-$arch/px" ./cmd/px
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$VERSION -X main.installer=release" -o "build/$os-$arch/px" ./cmd/px
             tar -czf "dist/px_${os}_${arch}.tar.gz" -C "build/$os-$arch" px
           done
           cd dist && sha256sum *.tar.gz > checksums.txt && cat checksums.txt

@@ -125,7 +125,7 @@ func (p *pxi) env() []string {
 			env = append(env, e)
 		}
 	}
-	return append(env, "PX_HOME="+p.home)
+	return append(env, "PX_HOME="+p.home, "PX_NO_UPDATE_CHECK=1")
 }
 
 // px runs a px command against this instance's home.

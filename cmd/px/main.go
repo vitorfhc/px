@@ -56,6 +56,7 @@ func init() {
 		{"static", staticHelp, setupStatic},
 		{"ui", uiHelp, setupUI},
 		{"autostart", autostartHelp, setupAutostart},
+		{"update", updateHelp, setupUpdate},
 		{"fmt", "px fmt js|html: formats stdin to stdout (the mirror runs it)\n", setupFmt},
 	}
 }
@@ -82,6 +83,7 @@ Commands (px CMD --help gives flags and examples):
   static   px static ls --path 'main'       the JS/HTML mirror; px static info FILE
   ui       px ui --open                     read-only web page to browse traffic, live
   autostart px autostart on                 start px and the UI at login, restarted if they die
+  update   px update                        update px to the latest release
 
 Target and label: every client sends them as its proxy credentials, the
 target as the username and the label as the password. Labels tell browsers,

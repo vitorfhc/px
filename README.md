@@ -186,6 +186,14 @@ git clone https://github.com/vitorfhc/px
 
 Inside the clone, `go install ./cmd/px` builds that checkout instead.
 
+`px update` moves px to the latest release, whichever of these installed it:
+a release binary is replaced after its checksum is verified, a `go install`
+build is reinstalled with `@latest`, and a clone build runs `git pull --ff-only`
+and `go install ./cmd/px` in that clone. `px update --check` only reports.
+Restart a running px (`px stop && px start`) to use the new version. The running px
+checks for a new release daily, and `px ps` and `px start` mention one on
+stderr, at most once a day; `PX_NO_UPDATE_CHECK=1` turns that off.
+
 Without Go, take the binary from the
 [latest release](https://github.com/vitorfhc/px/releases/latest) instead
 (`px_OS_ARCH.tar.gz` for `darwin` or `linux` on `arm64` or `amd64`, with

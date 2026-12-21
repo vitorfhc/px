@@ -24,6 +24,11 @@ a label. `px CMD --help` lists every flag; this file gives the workflows.
   (`--host '.*\.acme\.com'`); `--path` and `--ct` search.
 - **Data is on stdout; notes are on stderr**: the target used, `0 matches`.
 - **px is shared** with Chrome and other agents: stop it only if you started it.
+- **Update only when told.** Run `px update` when `px ps` or `px start` says
+  on stderr that a newer version is available, or when the user asks, never
+  speculatively or at session start. Then `px stop && px start` (only if you
+  started it), since the running px keeps the old version. `px update --check`
+  is cheap and exits 10 when an update exists.
 
 ## Join a target
 

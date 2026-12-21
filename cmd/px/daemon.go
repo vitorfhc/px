@@ -340,6 +340,7 @@ func serve(port int, noMirror bool) error {
 	p := newProxy(cfg.Port, ca, rg)
 	p.serve(ln)
 	log.Printf("px %s on 127.0.0.1:%d, pid %d, targets: %s", version, cfg.Port, os.Getpid(), strings.Join(targetNames(listTargets()), ", "))
+	go watchLatest()
 	s := <-sig
 	log.Printf("%v: stopping", s)
 	p.stop()
@@ -469,6 +470,7 @@ func printStarted(cfg daemonCfg, pid int) {
 		stdout.printf("mirror: on (px static ls -t NAME names the folder)\n")
 	}
 	stdout.printf("run: eval \"$(px env -t %s --label me)\"\n", example)
+	updateNote()
 	if _, err := os.Stat(filepath.Join(home(), "instances")); err == nil {
 		note("some old instances weren't moved to targets: see %s", filepath.Join(home(), "px.log"))
 	}
@@ -538,6 +540,7 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 			}
 			list = []*target{tg}
 		}
+		updateNote()
 		stdout.hint = "-t NAME for one target (ls " + shq(targetsDir()) + " names them all)"
 		if pid, ok := daemonPid(); ok {
 			stdout.printf("px running on 127.0.0.1:%d, pid %d\n", loadDaemon().Port, pid)

@@ -407,7 +407,7 @@ func TestHelp(t *testing.T) {
 		c.setup(fs)
 		fs.VisitAll(func(f *flag.Flag) {
 			// px start, serve, stop, ui and autostart act on px itself, every target with it.
-			if f.Name == "t" && (c.name == "start" || c.name == "serve" || c.name == "stop" || c.name == "ui" || c.name == "autostart") {
+			if f.Name == "t" && (c.name == "start" || c.name == "serve" || c.name == "stop" || c.name == "ui" || c.name == "autostart" || c.name == "update") {
 				return
 			}
 			if !strings.Contains(h, "-"+f.Name) {
