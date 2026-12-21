@@ -150,6 +150,7 @@ func httpGet(url string) (io.ReadCloser, error) {
 // unlike the GitHub API has no anonymous rate limit.
 func latestVersion() (string, error) {
 	c := *httpc
+	c.Timeout = 15 * time.Second // px update --check is a probe: don't hang on a bad network
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Get(releaseBase + "/latest")
 	if err != nil {
@@ -161,7 +162,11 @@ func latestVersion() (string, error) {
 	if resp.StatusCode/100 != 3 || i < 0 {
 		return "", fmt.Errorf("no latest release found at %s/latest", releaseBase)
 	}
-	return loc[i+len("/tag/"):], nil
+	tag := loc[i+len("/tag/"):]
+	if _, ok := semver(tag); !ok { // it goes into URLs and a go install argument
+		return "", fmt.Errorf("the latest release %q is not a version tag", tag)
+	}
+	return tag, nil
 }
 
 func setupUpdate(fset *flag.FlagSet) func([]string) error {
@@ -426,8 +431,14 @@ func readLatest() (li latestInfo) {
 }
 
 func (li latestInfo) save() {
-	if b, err := json.Marshal(li); err == nil {
-		os.WriteFile(latestPath(), b, 0600)
+	b, err := json.Marshal(li)
+	if err != nil {
+		return
+	}
+	// Rename, so a reader never sees half a file.
+	tmp := latestPath() + fmt.Sprintf(".%d", os.Getpid())
+	if os.WriteFile(tmp, b, 0600) != nil || os.Rename(tmp, latestPath()) != nil {
+		os.Remove(tmp)
 	}
 }
 
@@ -439,14 +450,21 @@ func watchLatest() {
 		return
 	}
 	for {
-		li := readLatest()
-		if time.Since(time.UnixMilli(li.Checked)) >= updateEvery {
-			if tag, err := latestVersion(); err == nil {
-				li.Tag, li.Checked = tag, time.Now().UnixMilli()
-				li.save()
-			}
-		}
+		refreshLatest()
 		time.Sleep(time.Hour)
+	}
+}
+
+// refreshLatest looks up the newest release if the cache is a day old. It
+// re-reads the cache after the lookup, so a note px ps made meanwhile stays.
+func refreshLatest() {
+	if time.Since(time.UnixMilli(readLatest().Checked)) < updateEvery {
+		return
+	}
+	if tag, err := latestVersion(); err == nil {
+		li := readLatest()
+		li.Tag, li.Checked = tag, time.Now().UnixMilli()
+		li.save()
 	}
 }
 

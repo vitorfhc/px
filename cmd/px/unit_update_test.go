@@ -257,3 +257,29 @@ func TestUpdateNote(t *testing.T) {
 		t.Errorf("noted though disabled: %q", got)
 	}
 }
+
+func TestRefreshLatest(t *testing.T) {
+	t.Setenv("PX_HOME", t.TempDir())
+	hits, loc := 0, "/tag/v9.9.9"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.Redirect(w, r, loc, http.StatusFound)
+	}))
+	defer srv.Close()
+	old := releaseBase
+	releaseBase = srv.URL
+	defer func() { releaseBase = old }()
+	latestInfo{Noted: "v9.9.8", NotedAt: 5}.save()
+	refreshLatest()
+	if li := readLatest(); li.Tag != "v9.9.9" || li.Noted != "v9.9.8" || li.NotedAt != 5 || hits != 1 {
+		t.Errorf("after refresh: %+v, %d hits", li, hits)
+	}
+	refreshLatest() // fresh: no second lookup
+	if hits != 1 {
+		t.Errorf("looked up again within a day: %d hits", hits)
+	}
+	loc = "/tag/nightly"
+	if v, err := latestVersion(); err == nil {
+		t.Errorf("accepted non-version tag %q", v)
+	}
+}
