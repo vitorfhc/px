@@ -3,8 +3,21 @@
   "name": "px",
   "version": "0.0.1",
   "description": "Sends this profile's traffic through px on 127.0.0.1:8090, with a target and a label.",
-  "permissions": ["proxy", "webRequest", "webRequestAuthProvider", "storage", "alarms"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "px" }
+  "permissions": [
+    "proxy",
+    "webRequest",
+    "webRequestAuthProvider",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "px"
+  }
 }

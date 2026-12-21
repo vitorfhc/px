@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "c35bff579520c0b93b643f8fb8e4537c9613b286",
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "package-name": "px",
+      "include-component-in-tag": false,
+      "draft": true,
+      "force-tag-creation": true,
+      "extra-files": [
+        "cmd/px/main.go",
+        { "type": "json", "path": "extension/manifest.json", "jsonpath": "$.version" }
+      ]
+    }
+  }
+}

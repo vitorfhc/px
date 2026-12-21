@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-// version is the release px was built from. Release builds set it from the
-// tag with -ldflags "-X main.version=X.Y.Z"; keep it equal to the latest tag.
-var version = "0.0.1"
+// version is the release px was built from. release-please bumps it in its
+// release PR, and release builds also set it with -ldflags "-X main.version=X.Y.Z".
+var version = "0.0.1" // x-release-please-version
 
 // exitError carries an exit code: 2 for usage and target errors.
 type exitError struct {

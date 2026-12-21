@@ -313,18 +313,21 @@ its path and two ways to trust it, without running either:
 
 ## Releasing
 
-Releases are cut by pushing a tag. Set the new version in both
-`cmd/px/main.go` (`var version = "0.0.2"`) and `extension/manifest.json`
-(`"version": "0.0.2"`), commit, then tag that commit and push the tag:
+Releases come from commit messages. Each commit on main starts with a
+[Conventional Commits](https://www.conventionalcommits.org/) type, as
+[AGENTS.md](AGENTS.md) spells out: `fix:` bumps the patch version, `feat:` the
+minor, and `feat!:` or a `BREAKING CHANGE:` footer the major. `docs:`,
+`chore:` and the like release nothing.
 
-```sh
-git tag v0.0.2 && git push origin v0.0.2
-```
+On each push to main, [`.github/workflows/release.yml`](.github/workflows/release.yml)
+runs `go vet ./...` and `go test -race ./...` on macOS, then release-please,
+which keeps one release PR open with the next version in `cmd/px/main.go` and
+`extension/manifest.json` and the changes in `CHANGELOG.md`. To release, merge
+that PR: release-please tags `vX.Y.Z`, and the workflow builds `CGO_ENABLED=0`
+binaries for macOS and Linux (arm64 and amd64) stamped with
+`-ldflags "-X main.version=X.Y.Z"`, attaches them with `checksums.txt`, and
+publishes the release. A `Release-As: X.Y.Z` footer in a commit forces the
+next version.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) then fails
-if the tag doesn't match both files, runs `go vet ./...` and
-`go test -race ./...`, builds `CGO_ENABLED=0` binaries for macOS and Linux
-(arm64 and amd64) with the version stamped in by
-`-ldflags "-X main.version=0.0.2"`, and publishes the GitHub Release
-`v0.0.2` with them and `checksums.txt`. It also runs the e2e suite, which
-doesn't block the release yet, so run `go test -tags e2e ./...` before tagging.
+The workflow also runs the e2e suite, which doesn't block yet, so run
+`go test -tags e2e ./...` before merging a release PR.
