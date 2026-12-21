@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.0](https://github.com/vitorfhc/px/compare/v0.1.0...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* add px update, and tell agents once a day when a newer px exists ([5c44f61](https://github.com/vitorfhc/px/commit/5c44f616de4ba537f090d521daba73479f3368c8))
+
+
+### Bug Fixes
+
+* **cli:** print false from px env on flag errors; accept a relative PX_HOME ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* correct the review's findings in the proxy, store, CLI, mirror and UI ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **curl:** replay bodies, targets and Content-Length as recorded ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **extension:** load the failed URL when px is down ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **mirror:** keep one refused path from blocking a commit ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **mirror:** never commit a user's repo or overwrite their README ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **proxy:** forward targets, Expect, 1xx and trailers as sent ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **proxy:** record failed requests' bodies and recover stale or dead tunnels ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **show:** write the stored bytes when a body doesn't decode ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **store:** stop px ui crashing on regex filters; never reuse ids after prune ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **ui:** keep hostile bodies from freezing the page ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* **ui:** send the px ui token in a header, not a cookie every 127.0.0.1 port got ([2d5c7d8](https://github.com/vitorfhc/px/commit/2d5c7d8a1dbd54454d931f889c4a655b4d2ec249))
+* write latest.json atomically, validate the release tag, time-box update --check ([9421a56](https://github.com/vitorfhc/px/commit/9421a566a8bfe311c90dd4fcf295e05bb7b3673d))
+
 ## [0.1.0](https://github.com/vitorfhc/px/compare/v0.0.1...v0.1.0) (2026-12-21)
 
 
