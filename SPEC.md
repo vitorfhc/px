@@ -385,7 +385,8 @@ The CLI must be usable without the skill: `--help` alone should be enough.
 The README covers people:
 - **How it works:** two diagrams, one of clients, px, the sites and the target folders, one of a request's path through px.
 - **What an agent sees:** real output from one session, as screenshots and text.
-- **Install:** `go install ./cmd/px` in the clone, with `$(go env GOPATH)/bin` on PATH. Keep the clone, since each profile loads `extension/` from it.
+- **Install:** `go install ./cmd/px` in the clone, with `$(go env GOPATH)/bin` on PATH, or the binary from the latest release. Keep the clone, since each profile loads `extension/` from it.
+- **Releasing:** bump both versions, commit, push a `vX.Y.Z` tag; what the workflow then does.
 - **Trusting the CA**, in one of two ways:
   - in the keychain with the command `px ca` prints, which asks for the password and makes every app on this Mac trust px;
   - for a dedicated Chrome only: `open -na 'Google Chrome' --args --user-data-dir=DIR --ignore-certificate-errors-spki-list=HASH`, then Load unpacked inside it. The flag works only together with `--user-data-dir`.
@@ -412,6 +413,8 @@ The Go 1.27 standard library, plus:
 - **Tests only:** `github.com/coder/websocket` (a WebSocket peer with permessage-deflate) and `github.com/chromedp/chromedp` (drives Chrome for Testing in gate 4).
 
 Build with `CGO_ENABLED=0` into a single binary. Anything else needs the user's OK.
+
+**Releases.** `version` in `cmd/px/main.go` and `version` in `extension/manifest.json` hold the latest release (0.0.1 now). Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml` on a macOS runner: it fails unless both say X.Y.Z, runs gate 1's `go vet` and `go test -race`, runs gate 2 without blocking (not yet proven on the runner), builds `CGO_ENABLED=0` with `-ldflags "-X main.version=X.Y.Z"` for darwin and linux on arm64 and amd64, and publishes the GitHub Release with `px_OS_ARCH.tar.gz` files and `checksums.txt`.
 
 ## Out of scope
 

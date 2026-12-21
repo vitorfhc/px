@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "px",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Sends this profile's traffic through px on 127.0.0.1:8090, with a target and a label.",
   "permissions": ["proxy", "webRequest", "webRequestAuthProvider", "storage", "alarms"],
   "host_permissions": ["<all_urls>"],

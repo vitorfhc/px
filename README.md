@@ -180,6 +180,19 @@ go install ./cmd/px          # needs Go 1.27; puts px in $(go env GOPATH)/bin
 Keep `$(go env GOPATH)/bin` on your PATH, and keep the clone: each Chrome
 profile loads the extension from its `extension/` folder.
 
+Without Go, take the binary from the
+[latest release](https://github.com/vitorfhc/px/releases/latest) instead
+(`px_OS_ARCH.tar.gz` for `darwin` or `linux` on `arm64` or `amd64`, with
+`checksums.txt`), and still keep the clone for the extension:
+
+```sh
+curl -fsSL https://github.com/vitorfhc/px/releases/latest/download/px_darwin_arm64.tar.gz | tar -xz px
+```
+
+That puts `px` in the current folder; move it to a folder on your PATH. A copy
+downloaded with a browser is quarantined by macOS:
+`xattr -d com.apple.quarantine px` lets it run.
+
 ## Quick start
 
 ```sh
@@ -297,3 +310,21 @@ its path and two ways to trust it, without running either:
 - Uninstall: `px stop`, run the removal command `px ca` prints, delete `~/.px`
   and the binary, and remove the extension in each profile, which also clears
   its proxy setting.
+
+## Releasing
+
+Releases are cut by pushing a tag. Set the new version in both
+`cmd/px/main.go` (`var version = "0.0.2"`) and `extension/manifest.json`
+(`"version": "0.0.2"`), commit, then tag that commit and push the tag:
+
+```sh
+git tag v0.0.2 && git push origin v0.0.2
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) then fails
+if the tag doesn't match both files, runs `go vet ./...` and
+`go test -race ./...`, builds `CGO_ENABLED=0` binaries for macOS and Linux
+(arm64 and amd64) with the version stamped in by
+`-ldflags "-X main.version=0.0.2"`, and publishes the GitHub Release
+`v0.0.2` with them and `checksums.txt`. It also runs the e2e suite, which
+doesn't block the release yet, so run `go test -tags e2e ./...` before tagging.

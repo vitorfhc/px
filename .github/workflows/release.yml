@@ -1,0 +1,54 @@
+# Pushing a tag vX.Y.Z publishes the GitHub Release vX.Y.Z: the unit gate,
+# then static binaries stamped with X.Y.Z, then the release with checksums.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check the tag matches the source
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "var version = \"$v\"" cmd/px/main.go || { echo "::error::cmd/px/main.go: set var version = \"$v\""; exit 1; }
+          grep -q "\"version\": \"$v\"" extension/manifest.json || { echo "::error::extension/manifest.json: set \"version\": \"$v\""; exit 1; }
+
+      - run: go vet ./...
+
+      - run: go test -race ./...
+
+      # Passes on a Mac (about 1 min) but not yet proven on this runner, so it
+      # doesn't block the release yet: once it passes here, drop continue-on-error.
+      - name: End to end (not blocking)
+        continue-on-error: true
+        run: go test -tags e2e -timeout 10m ./...
+
+      - name: Build
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          mkdir dist
+          for t in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            os="${t%/*}" arch="${t#*/}"
+            mkdir -p "build/$os-$arch"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v" -o "build/$os-$arch/px" ./cmd/px
+            tar -czf "dist/px_${os}_${arch}.tar.gz" -C "build/$os-$arch" px
+          done
+          cd dist && shasum -a 256 *.tar.gz > checksums.txt && cat checksums.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "px $GITHUB_REF_NAME" --generate-notes
