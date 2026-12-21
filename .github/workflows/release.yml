@@ -1,4 +1,4 @@
-# Every push to main runs the unit gate, then release-please. release-please
+# Every push to main runs gates 1 and 2, then release-please. release-please
 # keeps a release PR open that bumps the version from the Conventional Commit
 # prefixes since the last release (fix: patch, feat: minor, feat!: major) and
 # updates CHANGELOG.md. Merging that PR tags vX.Y.Z and creates a draft
@@ -30,11 +30,11 @@ jobs:
 
       - run: go test -race ./...
 
-      # Passes on a Mac (about 1 min) but not yet proven on this runner, so it
-      # doesn't block yet: once it passes here, drop continue-on-error.
-      - name: End to end (not blocking)
-        continue-on-error: true
-        run: go test -tags e2e -timeout 10m ./...
+      # TestEnvRoutesTools sends Python's requests through px; the runner's
+      # Homebrew python3 lacks it and refuses pip without the flag.
+      - run: python3 -m pip install --quiet --break-system-packages requests
+
+      - run: go test -tags e2e -timeout 10m ./...
 
   release-please:
     needs: test
