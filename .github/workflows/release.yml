@@ -57,7 +57,8 @@ jobs:
   build:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
-    runs-on: macos-latest
+    # Pure-Go cross-builds need no Mac, and Ubuntu runners rarely queue.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
@@ -87,7 +88,7 @@ jobs:
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "build/$os-$arch/px" ./cmd/px
             tar -czf "dist/px_${os}_${arch}.tar.gz" -C "build/$os-$arch" px
           done
-          cd dist && shasum -a 256 *.tar.gz > checksums.txt && cat checksums.txt
+          cd dist && sha256sum *.tar.gz > checksums.txt && cat checksums.txt
 
       - name: Attach and publish
         env:
