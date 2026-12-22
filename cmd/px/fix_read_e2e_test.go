@@ -156,7 +156,9 @@ func TestFixReadCurlReplays(t *testing.T) {
 		t.Errorf("pending: replay differs\n%s", d)
 	}
 
-	// px stop aborts it; its body waits in tmp/ for the next start.
+	// px stop aborts it. Stop and the request race to record the row: stop
+	// leaves the body in tmp/ for the next start, and px show says so; a
+	// request that saw its connection close first stored the body itself.
 	p.stop()
 	cmdline := p.pxOK("curl", id, "--direct")
 	if d := fixSame(orig, fixReplay(t, p, got, cmdline)); d != "" {
@@ -165,8 +167,20 @@ func TestFixReadCurlReplays(t *testing.T) {
 	if b := p.pxOK("body", id, "--req"); b != orig.Body {
 		t.Errorf("px body --req of the aborted row: %q", b)
 	}
-	if out, errs, _ := p.px("show", id, "--req", "--body"); out != orig.Body+"\n" || !strings.Contains(errs, "aborted") {
+	out, errs, _ := p.px("show", id, "--req", "--body")
+	if out != orig.Body+"\n" {
 		t.Errorf("px show --req --body of the aborted row: %q %q", out, errs)
+	}
+	if !strings.Contains(errs, "aborted") { // no note: the body must be stored, the row aborted
+		state := any("no such row")
+		for _, r := range p.rows() {
+			if fmt.Sprint(r["id"]) == id {
+				state = r["state"]
+			}
+		}
+		if _, err := os.Stat(filepath.Join(p.home, "targets", "t", "tmp", id+".req.part")); state != "aborted" || err == nil {
+			t.Errorf("px show --req --body gave no note for row %s: state %v, its part file: %v", id, state, err)
+		}
 	}
 }
 
