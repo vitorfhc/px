@@ -86,6 +86,18 @@ func (t *tunnel) takeFirst() net.Conn {
 	return c
 }
 
+// expireFirst closes the handshake's conn if no request has taken it after
+// parkFor; the first request then dials anew. Nothing reads the conn while it
+// waits, so px can't tell when it dies: the server's idle close, a network
+// change.
+func (t *tunnel) expireFirst() {
+	time.AfterFunc(parkFor, func() {
+		if c := t.takeFirst(); c != nil {
+			c.Close()
+		}
+	})
+}
+
 func (t *tunnel) isFirst(c net.Conn) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -405,6 +417,7 @@ func (p *proxy) mitm(t *tunnel, h *tls.ClientHelloInfo) (*tls.Config, error) {
 	chosen := uc.ConnectionState().NegotiatedProtocol
 	t.first, t.orig = uc, uc
 	t.tr = p.tunnelTransport(t, sni, chosen)
+	t.expireFirst()
 	if chosen != "" {
 		cfg.NextProtos = []string{chosen}
 	}
@@ -441,6 +454,11 @@ func (p *proxy) tunnelTransport(t *tunnel, sni, chosen string) *http.Transport {
 		},
 	}
 }
+
+// parkFor is how long the handshake's upstream conn waits for the tunnel's
+// first request. A client that takes longer (Chrome's preconnects) costs one
+// more dial; a conn that died while it waited would cost the request.
+var parkFor = 2 * time.Second
 
 // closedIdle reports whether the server has closed an h1 conn that sat idle
 // since the handshake: a read that would block means it is open. Only for
@@ -490,6 +508,7 @@ func (p *proxy) redial(t *tunnel) (http.RoundTripper, error) {
 		return nil, errors.New("the client closed the tunnel")
 	}
 	t.first, t.orig, t.tr = uc, uc, tr
+	t.expireFirst()
 	return tr, nil
 }
 
@@ -729,6 +748,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	}
 	body := newBody()
 	sent := false // the transport had the body
+	tries := 0    // RoundTrips so far
 
 	end := func(times string) {
 		doneResp()
@@ -792,7 +812,12 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 			h.Set("Content-Type", "text/plain; charset=utf-8")
 			tg.w.respond(id, http.StatusBadGateway, headerText("", h), time.Since(start).Milliseconds(), "text/plain; charset=utf-8", "", "http")
 			w.WriteHeader(http.StatusBadGateway)
-			io.WriteString(w, "px: "+err.Error()+"\n")
+			// A page can read this body, so it doesn't name px's version.
+			msg := "px: " + err.Error()
+			if tries > 1 {
+				msg += fmt.Sprintf(" (tried %d times)", tries)
+			}
+			io.WriteString(w, msg+"\n")
 		}
 		end("")
 	}
@@ -828,9 +853,12 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	}
 	// h2 reports a request written once its frames are flushed; h1 reports it
 	// before the flush, so only h2's report proves the server has it.
-	var wrote, onFirst, gotByte atomic.Bool
+	var wrote, onFirst, gotConn, gotByte atomic.Bool
 	trace := &httptrace.ClientTrace{
-		GotConn:              func(i httptrace.GotConnInfo) { onFirst.Store(t.isFirst(i.Conn)) },
+		GotConn: func(i httptrace.GotConnInfo) {
+			gotConn.Store(true) // by any try
+			onFirst.Store(t.isFirst(i.Conn))
+		},
 		GotFirstResponseByte: func() { gotByte.Store(true) },
 		WroteRequest:         func(i httptrace.WroteRequestInfo) { wrote.Store(i.Err == nil) },
 		Wait100Continue: func() {
@@ -873,8 +901,18 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	if _, ok := hdr["User-Agent"]; !ok {
 		hdr["User-Agent"] = nil // keeps Go from adding its own
 	}
-	sent = true
+	sent, tries = true, 1
 	resp, err := tr.RoundTrip(out)
+	// resend sends the request once more, a body from its start.
+	resend := func() {
+		if tee != nil {
+			out = out.WithContext(out.Context()) // the failed try may still hold the old one
+			out.Body = newBody()
+			body = out.Body
+		}
+		tries++
+		resp, err = tr.RoundTrip(out)
+	}
 	idempotent := r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" || r.Method == "TRACE"
 	// The handshake's conn may have sat idle until the server closed it, and
 	// Go retries only on conns it reused: send once more, on a fresh conn, if
@@ -894,10 +932,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 			}
 		}
 		if unread {
-			out = out.WithContext(out.Context()) // the failed try may still hold the old one
-			out.Body = newBody()
-			body = out.Body
-			resp, err = tr.RoundTrip(out)
+			resend()
 		}
 	}
 	// After a network change pooled conns can be dead while Go still holds
@@ -907,7 +942,20 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	var oe *net.OpError
 	for i := 0; i < 6 && err != nil && body == http.NoBody && errors.As(err, &oe) && oe.Op == "write" &&
 		(idempotent || !wrote.Load()); i++ {
-		resp, err = tr.RoundTrip(out)
+		resend()
+	}
+	// A body can't be replayed once a conn has had the request. But when no
+	// try got a conn, none of it was sent: the handshake's h2 conn was dead
+	// when the transport took it, and the preface failed to write. Send it
+	// once more, then: that try dials anew, and a dial that fails is final.
+	if err != nil && tee != nil && !gotConn.Load() && errors.As(err, &oe) && oe.Op == "write" && r.Context().Err() == nil {
+		if _, ok := tee.stop(); ok {
+			began := tee.began
+			tee.mu.Unlock()
+			if !began {
+				resend()
+			}
+		}
 	}
 	mu.Lock()
 	final = true // no 1xx after this

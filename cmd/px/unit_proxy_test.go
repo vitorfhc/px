@@ -32,10 +32,13 @@ func (c *deadConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-// deadNet dials h2 upstream conns that all go dead on change.
+// deadNet dials h2 upstream conns that all go dead on change. Its first
+// stillborn conns are dead as the transport gets them, as the handshake's
+// conn is when it died waiting for the tunnel's first request.
 type deadNet struct {
-	mu    sync.Mutex
-	flags []*atomic.Bool
+	mu        sync.Mutex
+	flags     []*atomic.Bool
+	stillborn int
 }
 
 func (n *deadNet) transport(t *testing.T) *http.Transport {
@@ -49,10 +52,13 @@ func (n *deadNet) transport(t *testing.T) *http.Transport {
 			}
 			dead := &atomic.Bool{}
 			n.mu.Lock()
+			stillborn := len(n.flags) < n.stillborn
 			n.flags = append(n.flags, dead)
 			n.mu.Unlock()
 			uc := tls.Client(&deadConn{raw, dead}, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
-			return uc, uc.HandshakeContext(ctx)
+			err = uc.HandshakeContext(ctx)
+			dead.Store(stillborn)
+			return uc, err
 		}}
 	t.Cleanup(tr.CloseIdleConnections)
 	return tr
@@ -75,6 +81,13 @@ func (n *deadNet) dials() int {
 // tunnelTo gives a px target in a new PX_HOME and returns a func that sends
 // one request through forward to addr over tr.
 func tunnelTo(t *testing.T, addr string, tr http.RoundTripper) func(method, path, body string) *httptest.ResponseRecorder {
+	send, _ := tunnelRec(t, addr, tr)
+	return send
+}
+
+// tunnelRec is tunnelTo, with a func that returns the last request's row and
+// the request body px recorded for it.
+func tunnelRec(t *testing.T, addr string, tr http.RoundTripper) (func(method, path, body string) *httptest.ResponseRecorder, func() (*row, string)) {
 	t.Setenv("PX_HOME", t.TempDir())
 	if err := setupTarget(flag.NewFlagSet("target", flag.ContinueOnError))([]string{"add", "t"}); err != nil {
 		t.Fatal(err)
@@ -89,14 +102,35 @@ func tunnelTo(t *testing.T, addr string, tr http.RoundTripper) func(method, path
 	p := newProxy(0, nil, rg)
 	tn := &tunnel{tg: tg, label: "l", scheme: "https", host: host, port: port, tr: tr}
 	return func(method, path, body string) *httptest.ResponseRecorder {
-		var rb io.Reader
-		if body != "" {
-			rb = strings.NewReader(body)
+			var rb io.Reader
+			if body != "" {
+				rb = strings.NewReader(body)
+			}
+			w := httptest.NewRecorder()
+			p.forward(w, httptest.NewRequest(method, path, rb), tn)
+			return w
+		}, func() (*row, string) {
+			t.Helper()
+			tg.w.commit()
+			var id int64
+			if err := tg.db.QueryRow("SELECT max(id) FROM requests").Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			r, err := getRow(tg.db, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.reqHash == "" {
+				return r, ""
+			}
+			rc, err := openBody(tg.dir, r.reqHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			b, _ := io.ReadAll(rc)
+			return r, string(b)
 		}
-		w := httptest.NewRecorder()
-		p.forward(w, httptest.NewRequest(method, path, rb), tn)
-		return w
-	}
 }
 
 // Pooled h2 conns that died with the network cost a bodyless request
@@ -226,5 +260,56 @@ func TestNoResendOnceWritten(t *testing.T) {
 	}
 	if h := headers.Load(); h != 1 {
 		t.Errorf("server got the POST %d times, want 1", h)
+	}
+}
+
+// A request with a body goes again when no try got a conn: the handshake's h2
+// conn died waiting for the tunnel's first request, so the preface failed to
+// write and nothing of the request was sent (`px: write ...: broken pipe`).
+// The server gets the body once and whole, and so does the record. Once is
+// all: a second dead conn is a 502 that says how often px tried.
+func TestNoConnResend(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, r.Method+" "+string(b))
+		mu.Unlock()
+		io.WriteString(w, "ok")
+	}))
+	up.EnableHTTP2 = true
+	up.StartTLS()
+	t.Cleanup(up.Close)
+	addr := strings.TrimPrefix(up.URL, "https://")
+	seen := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+
+	body := strings.Repeat("x", 300<<10) // more than one read
+	nw := &deadNet{stillborn: 1}
+	send, last := tunnelRec(t, addr, nw.transport(t))
+	w := send("POST", "/x", body)
+	if s := seen(); w.Code != 200 || len(s) != 1 || s[0] != "POST "+body || nw.dials() != 2 {
+		t.Errorf("POST with a body, the first conn dead: %d %q, the server saw it %d times, %d dials (want 200, once, 2)",
+			w.Code, strings.TrimSpace(w.Body.String()), len(s), nw.dials())
+	}
+	if r, rec := last(); r.state != "done" || r.reqLen != int64(len(body)) || rec != body {
+		t.Errorf("its row: state %s, %d bytes of body recorded (want done, %d)", r.state, len(rec), len(body))
+	}
+
+	nw = &deadNet{stillborn: 2}
+	send, last = tunnelRec(t, addr, nw.transport(t))
+	w = send("POST", "/x", "a=1")
+	want := "broken pipe (tried 2 times)\n"
+	if s := seen(); w.Code != 502 || !strings.HasSuffix(w.Body.String(), want) || strings.Contains(w.Body.String(), version) ||
+		len(s) != 1 || nw.dials() != 2 {
+		t.Errorf("POST with a body, two conns dead: %d %q, the server saw %d requests, %d dials (want 502 ending in %q, 1, 2)",
+			w.Code, w.Body.String(), len(s), nw.dials(), want)
+	}
+	if r, rec := last(); r.state != "error" || rec != "a=1" {
+		t.Errorf("its row: state %s, body %q (want error, a=1)", r.state, rec)
 	}
 }

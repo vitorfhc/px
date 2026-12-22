@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -506,6 +507,83 @@ func TestFixFirstConnNoDuplicate(t *testing.T) {
 		mu.Unlock()
 		if resp.StatusCode != c.status || n != c.times {
 			t.Errorf("%s on a handshake conn that broke unanswered: %d, and the server saw it %d times (want %d, %d)", c.method, resp.StatusCode, n, c.status, c.times)
+		}
+	}
+}
+
+// keepListener hands a test the raw conns a server accepts.
+type keepListener struct {
+	net.Listener
+	ch chan net.Conn
+}
+
+func (l *keepListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.ch <- c
+	}
+	return c, err
+}
+
+// The handshake's upstream conn waits parkFor for the tunnel's first request;
+// then px closes it and the request dials anew. Nothing reads the conn while
+// it waits, so px can't tell when it dies: used late, a dead one cost a POST
+// with a body a 502 (`px: write ...: broken pipe` on h2), which px can't
+// send twice. Here the server resets it, closes it, or leaves it open.
+func TestFixParkedConnExpires(t *testing.T) {
+	old := parkFor
+	parkFor = 100 * time.Millisecond
+	t.Cleanup(func() { parkFor = old })
+	px, pool := inProxy(t)
+	for _, proto := range []string{"h2", "http/1.1"} {
+		up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "%s %s %s", r.Method, r.Proto, b)
+		}))
+		kl := &keepListener{up.Listener, make(chan net.Conn, 16)}
+		up.Listener = kl
+		up.EnableHTTP2 = proto == "h2"
+		up.Config.ErrorLog = log.New(io.Discard, "", 0)
+		up.StartTLS()
+		t.Cleanup(up.Close)
+		addr := strings.TrimPrefix(up.URL, "https://")
+		for _, kill := range []string{"reset", "close", ""} {
+			tc := inTunnel(t, px, pool, addr, []string{proto})
+			parked := <-kl.ch
+			switch kill {
+			case "reset":
+				parked.(*net.TCPConn).SetLinger(0)
+				parked.Close()
+			case "close":
+				parked.Close()
+			}
+			time.Sleep(3 * parkFor)
+			var resp *http.Response
+			var err error
+			if proto == "h2" {
+				req, _ := http.NewRequest("POST", up.URL+"/x", strings.NewReader("a=1"))
+				resp, err = h2Over(t, tc).RoundTrip(req)
+			} else {
+				io.WriteString(tc, "POST /x HTTP/1.1\r\nHost: "+addr+"\r\nContent-Length: 3\r\n\r\na=1")
+				resp, err = http.ReadResponse(bufio.NewReader(tc), nil)
+			}
+			if err != nil {
+				t.Fatalf("%s, parked conn %q: %v", proto, kill, err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			want := "POST HTTP/1.1 a=1"
+			if proto == "h2" {
+				want = "POST HTTP/2.0 a=1"
+			}
+			fresh := 0
+			for len(kl.ch) > 0 {
+				<-kl.ch
+				fresh++
+			}
+			if resp.StatusCode != 200 || string(b) != want || fresh != 1 {
+				t.Errorf("%s, parked conn %q: %d %q after %d fresh dials (want 200 %q, 1)", proto, kill, resp.StatusCode, b, fresh, want)
+			}
 		}
 	}
 }
