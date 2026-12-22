@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/vitorfhc/px/compare/v0.2.0...v0.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* don't resend a POST once px has begun to read its body ([69e4684](https://github.com/vitorfhc/px/commit/69e468432b9491ba528ef076f06da4433587605a))
+* don't use a handshake connection that waited over 2 s ([e557029](https://github.com/vitorfhc/px/commit/e557029358aa048a02d1c05a8c019bef7d871e12))
+
 ## [0.2.0](https://github.com/vitorfhc/px/compare/v0.1.0...v0.2.0) (2026-12-21)
 
 
