@@ -482,16 +482,20 @@ func TestFixFirstConnNoDuplicate(t *testing.T) {
 			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 		}
 	})
+	const none, empty = "Content-Length: 0\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
 	for _, c := range []struct {
 		method string
+		body   string
 		status int
 		times  int
-	}{{"GET", 200, 2}, {"POST", 502, 1}} {
+	}{{"GET", none, 200, 2}, {"POST", none, 502, 1},
+		{"GET", empty, 200, 2}, // an empty body of unknown length is read, and still whole
+	} {
 		mu.Lock()
 		conns, seen = 0, map[string]int{}
 		mu.Unlock()
 		tc := inTunnel(t, px, pool, addr, []string{"http/1.1"})
-		fmt.Fprintf(tc, "%s /x HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\n\r\n", c.method, addr)
+		fmt.Fprintf(tc, "%s /x HTTP/1.1\r\nHost: %s\r\n%s", c.method, addr, c.body)
 		resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -503,6 +507,39 @@ func TestFixFirstConnNoDuplicate(t *testing.T) {
 		if resp.StatusCode != c.status || n != c.times {
 			t.Errorf("%s on a handshake conn that broke unanswered: %d, and the server saw it %d times (want %d, %d)", c.method, resp.StatusCode, n, c.status, c.times)
 		}
+	}
+}
+
+// A request whose body px has begun to read is not sent again, even when the
+// read gave no bytes: the transport sends the head before it reads the body,
+// so the server may be acting on it. Here nothing fails upstream: a POST's
+// chunked body is malformed from its first byte.
+func TestFixBodyBegunNoResend(t *testing.T) {
+	px, pool := inProxy(t)
+	var mu sync.Mutex
+	conns := 0
+	addr := rawServer(t, func(c net.Conn, br *bufio.Reader) {
+		mu.Lock()
+		conns++ // before the TLS handshake, so before px can use the conn
+		mu.Unlock()
+		for {
+			if _, err := readHead(br); err != nil {
+				return
+			}
+		}
+	})
+	tc := inTunnel(t, px, pool, addr, []string{"http/1.1"})
+	io.WriteString(tc, "POST /x HTTP/1.1\r\nHost: "+addr+"\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	mu.Lock()
+	n := conns
+	mu.Unlock()
+	if resp.StatusCode != 502 || n != 1 {
+		t.Errorf("POST with a body that fails at its first byte: %d, and px dialed the server %d times (want 502, 1)", resp.StatusCode, n)
 	}
 }
 

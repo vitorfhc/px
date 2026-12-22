@@ -595,6 +595,7 @@ type teeBody struct {
 	gate    func() error // run before the first read
 	mu      sync.Mutex   // held while reading
 	n       int64
+	began   bool // a read of r has started: the request's head may be sent
 	stopped atomic.Bool
 	once    sync.Once
 	done    chan struct{}
@@ -617,6 +618,7 @@ func (t *teeBody) Read(b []byte) (int, error) {
 			return 0, err
 		}
 	}
+	t.began = true
 	n, err := t.r.Read(b)
 	t.n += int64(n)
 	t.s.write(b[:n])
@@ -878,16 +880,18 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 	// Go retries only on conns it reused: send once more, on a fresh conn, if
 	// nothing came back and px still has the whole request. As Go does, only a
 	// request that is idempotent or was never written: a server may have acted
-	// on a POST before the conn broke. (closedIdle catches most idle closes
-	// before anything is written.)
+	// on a POST before the conn broke. The transport sends the head before it
+	// reads the body, so once a read has begun, even one that gave no bytes,
+	// only an idempotent request goes again. (closedIdle catches most idle
+	// closes before anything is written.)
 	if err != nil && onFirst.Load() && !gotByte.Load() && (idempotent || !wrote.Load()) && r.Context().Err() == nil {
 		unread := tee == nil
 		if !unread {
 			n, ok := tee.stop()
 			if ok {
+				unread = n == 0 && (idempotent || !tee.began)
 				tee.mu.Unlock()
 			}
-			unread = ok && n == 0
 		}
 		if unread {
 			out = out.WithContext(out.Context()) // the failed try may still hold the old one
