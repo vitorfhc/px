@@ -63,6 +63,7 @@ type pxi struct {
 	home string
 	name string
 	port int
+	ext  int // the control port; the first serve picks it, and later ones keep it
 	cmd  *exec.Cmd
 	log  *bytes.Buffer
 }
@@ -104,6 +105,10 @@ func (p *pxi) serve(args ...string) {
 		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", p.port))
 		if err == nil {
 			resp.Body.Close()
+			b, _ := os.ReadFile(filepath.Join(p.home, "px.json"))
+			var cfg daemonCfg
+			json.Unmarshal(b, &cfg)
+			p.ext = cfg.ExtPort
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -125,7 +130,7 @@ func (p *pxi) env() []string {
 			env = append(env, e)
 		}
 	}
-	return append(env, "PX_HOME="+p.home, "PX_NO_UPDATE_CHECK=1")
+	return append(env, "PX_HOME="+p.home, "PX_NO_UPDATE_CHECK=1", "PX_EXT_PORT="+strconv.Itoa(p.ext))
 }
 
 // px runs a px command against this instance's home.

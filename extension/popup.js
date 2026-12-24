@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const labelRule = /^[A-Za-z0-9._+-]{1,64}$/;
 const targetRule = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/;
-let port = 8090;
+let port = 8090, typed = 0;
 
 // px answers GET / with its targets, so the popup can say whether this
 // profile's target exists.
@@ -19,19 +19,26 @@ async function check() {
   }
 }
 
-chrome.storage.local.get(["on", "testPort", "fallback", "target"]).then(async (s) => {
-  s = { on: true, testPort: 8090, fallback: false, target: "", ...s };
-  port = s.testPort;
-  $("label").value = await savedLabel();
-  $("target").value = s.target;
+// Shows what is stored, now and when px ext changes it while the popup is
+// open. It waits for a pause in typing, and leaves a field that isn't valid yet.
+async function show() {
+  const s = { on: true, proxyPort: 8090, fallback: false, target: "", ...(await chrome.storage.local.get(["on", "proxyPort", "fallback", "target"])) };
+  const label = await savedLabel();
+  if (Date.now() - typed < 1000) return void setTimeout(show, 1000);
+  port = s.proxyPort;
+  if (!$("label").classList.contains("bad")) $("label").value = label;
+  if (!$("target").classList.contains("bad")) $("target").value = s.target;
   $("on").checked = s.on;
   $("fallback").checked = s.fallback;
   notes();
   check();
-});
+}
+show();
+chrome.storage.onChanged.addListener(show);
 
 // Saves a field once it passes its rule; an empty target is saved too.
 const field = (id, rule, bad, after) => ($(id).oninput = () => {
+  typed = Date.now();
   const v = $(id).value, ok = rule.test(v) || (id === "target" && v === "");
   $(id).classList.toggle("bad", !ok);
   $(id + "-note").textContent = ok ? $(id + "-note").dataset.text : bad;

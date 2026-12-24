@@ -1,6 +1,6 @@
 ---
 name: px
-description: px, the HTTP(S) proxy that records a target's traffic for security testing. Use to send requests through px, read its history (requests, SSE streams, WebSocket frames), replay a request with curl, or read the mirror of the JS and HTML the browser loaded.
+description: px, the HTTP(S) proxy that records a target's traffic for security testing. Use to send requests through px, read its history (requests, SSE streams, WebSocket frames), replay a request with curl, read the mirror of the JS and HTML the browser loaded, or switch the user's Chrome profile to another target, label or direct browsing.
 ---
 
 # px
@@ -136,6 +136,20 @@ px prune -t acme --label 'a|b' && px start
 px show 42 --ws                                 # > sent, < received
 px show 42 --ws --max 999999999 > /tmp/42.ws    # every frame, for rg (--req/--resp skip frames)
 ```
+
+## Change the user's Chrome
+
+```sh
+px ext                                    # connected profiles: id, target, label, proxy, fallback, badge
+px ext set 3fa9 --target acme --label alice   # live once it returns
+```
+
+These profiles are the user's **live browser**: run `px ext set` only when the
+user asks for that change, then tell them what it was before. When px notes
+requests `still open`, ask the user to reload those pages: they record under the
+old label until then. With `--proxy off`, px records nothing from that profile;
+set it before a `px stop` the user wants to browse through. Exit 1 means
+unconfirmed: check `px ext`, and repeat the same command if needed.
 
 ## Show the user the traffic
 

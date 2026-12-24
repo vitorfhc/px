@@ -7,6 +7,7 @@ package main
 // --remote-debugging-port=0, and stops only the browser it launched.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -44,12 +45,86 @@ es.onmessage = (e) => {
 es.addEventListener("done", () => { es.close(); window.done = true; });
 </script>`
 
-func TestChrome(t *testing.T) {
+// startChrome starts Chrome with a new profile and a copy of the extension that
+// uses p's control port, not the one of the px this machine runs. It returns
+// the browser and the extension's id, and ends the browser with the test.
+func startChrome(t *testing.T, p *pxi) (context.Context, string) {
 	exe, _ := filepath.Abs("../../.chrome/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
 	if _, err := os.Stat(exe); err != nil {
 		t.Skip("no Chrome for Testing in .chrome/")
 	}
-	ext, _ := filepath.Abs("../../extension")
+	ext, err := filepath.EvalSymlinks(t.TempDir())
+	if err == nil {
+		err = os.CopyFS(ext, os.DirFS("../../extension"))
+	}
+	js, _ := os.ReadFile(filepath.Join(ext, "background.js"))
+	if err == nil {
+		err = os.WriteFile(filepath.Join(ext, "background.js"), bytes.Replace(js, []byte("controlPort = 8089"), []byte("controlPort = "+strconv.Itoa(p.ext)), 1), 0644)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spki string
+	for _, l := range strings.Split(p.pxOK("ca"), "\n") {
+		if v, ok := strings.CutPrefix(l, "spki: "); ok {
+			spki = v
+		}
+	}
+
+	profile, err := os.MkdirTemp("", "px-chrome-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(profile) })
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(exe),
+		chromedp.UserDataDir(profile),
+		remote.WebSocket,
+		chromedp.Flag("remote-debugging-port", "0"),
+		chromedp.Flag("disable-extensions", false),
+		chromedp.Flag("load-extension", ext),
+		chromedp.Flag("ignore-certificate-errors-spki-list", spki),
+		chromedp.WindowSize(800, 600),
+	)
+	actx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
+	t.Cleanup(cancelAlloc)
+	bctx, cancelBrowser := chromedp.NewContext(actx)
+	t.Cleanup(cancelBrowser)
+	if err := chromedp.Do(bctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { chromedp.Cancel(bctx) }) // closes the browser this test started
+
+	// Chrome names an unpacked extension by the SHA-256 of its path, in a-p.
+	sum := sha256.Sum256([]byte(ext))
+	extID := strings.Map(func(r rune) rune {
+		if r <= '9' {
+			return 'a' + r - '0'
+		}
+		return 'k' + r - 'a'
+	}, hex.EncodeToString(sum[:16]))
+	var workers []string
+	for i := 0; i < 100; i++ {
+		ts, _ := chromedp.Targets(bctx)
+		workers = workers[:0]
+		for _, tg := range ts {
+			if tg.Type == "service_worker" {
+				workers = append(workers, tg.URL)
+			}
+		}
+		if slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
+		t.Fatalf("the extension %s didn't load; service workers: %v", extID, workers)
+	}
+
+	return bctx, extID
+}
+
+func TestChrome(t *testing.T) {
 	shots := os.Getenv("PX_SHOTS") // a folder for the screenshots, if set
 	shot := func(ctx context.Context, name string) {
 		if shots == "" {
@@ -63,13 +138,6 @@ func TestChrome(t *testing.T) {
 	}
 
 	p := startPx(t)
-	var spki string
-	for _, l := range strings.Split(p.pxOK("ca"), "\n") {
-		if v, ok := strings.CutPrefix(l, "spki: "); ok {
-			spki = v
-		}
-	}
-
 	tokens := []string{"px ", "streams ", "this ", "reply ", "one ", "token ", "at ", "a ", "time ", "through ", "Chrome", "."}
 	var mu sync.Mutex
 	written := make([]time.Time, len(tokens))
@@ -107,55 +175,7 @@ func TestChrome(t *testing.T) {
 	plain.Start()
 	defer plain.Close()
 
-	profile, err := os.MkdirTemp("", "px-chrome-profile")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(profile)
-	opts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.ExecPath(exe),
-		chromedp.UserDataDir(profile),
-		remote.WebSocket,
-		chromedp.Flag("remote-debugging-port", "0"),
-		chromedp.Flag("disable-extensions", false),
-		chromedp.Flag("load-extension", ext),
-		chromedp.Flag("ignore-certificate-errors-spki-list", spki),
-		chromedp.WindowSize(800, 600),
-	)
-	actx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
-	defer cancelAlloc()
-	bctx, cancelBrowser := chromedp.NewContext(actx)
-	defer cancelBrowser()
-	if err := chromedp.Do(bctx); err != nil {
-		t.Fatal(err)
-	}
-	defer chromedp.Cancel(bctx) // closes the browser this test started
-
-	// Chrome names an unpacked extension by the SHA-256 of its path, in a-p.
-	sum := sha256.Sum256([]byte(ext))
-	extID := strings.Map(func(r rune) rune {
-		if r <= '9' {
-			return 'a' + r - '0'
-		}
-		return 'k' + r - 'a'
-	}, hex.EncodeToString(sum[:16]))
-	var workers []string
-	for i := 0; i < 100; i++ {
-		ts, _ := chromedp.Targets(bctx)
-		workers = workers[:0]
-		for _, tg := range ts {
-			if tg.Type == "service_worker" {
-				workers = append(workers, tg.URL)
-			}
-		}
-		if slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !slices.Contains(workers, "chrome-extension://"+extID+"/background.js") {
-		t.Fatalf("the extension %s didn't load; service workers: %v", extID, workers)
-	}
+	bctx, extID := startChrome(t, p)
 
 	// The popup, opened as a tab.
 	pop, cancelPop := chromedp.NewContext(bctx)
@@ -193,12 +213,8 @@ func TestChrome(t *testing.T) {
 		t.Fatalf("a new profile's popup: %+v, %v", f, err)
 	}
 	t.Logf("a new profile's label: %s", f.Label)
-	// The port has no field (px is on 8090); this px runs on a test port.
-	if _, err := chromedp.Run(pop, chromedp.Evaluate[chromedp.Void](`chrome.storage.local.set({testPort: `+port+`})`)); err != nil {
-		t.Fatal(err)
-	}
-	chromedp.Do(pop, chromedp.Reload())
-	wait(pop, `document.getElementById("status").textContent !== ""`)
+	// The port has no field: px names this px's test port on the control port.
+	wait(pop, `port === `+port+` && document.getElementById("status").textContent !== ""`)
 	if s := status(); s != "type a target: px ps lists them" {
 		t.Fatalf("popup with no target: %q", s)
 	}

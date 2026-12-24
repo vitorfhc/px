@@ -55,6 +55,7 @@ func init() {
 		{"prune", pruneHelp, setupPrune},
 		{"static", staticHelp, setupStatic},
 		{"ui", uiHelp, setupUI},
+		{"ext", extHelp, setupExt},
 		{"autostart", autostartHelp, setupAutostart},
 		{"update", updateHelp, setupUpdate},
 		{"fmt", "px fmt js|html: formats stdin to stdout (the mirror runs it)\n", setupFmt},
@@ -82,6 +83,7 @@ Commands (px CMD --help gives flags and examples):
   prune    px prune -t acme --before 7d     delete old traffic (px stopped)
   static   px static ls --path 'main'       the JS/HTML mirror; px static info FILE
   ui       px ui --open                     read-only web page to browse traffic, live
+  ext      px ext set --label bob           read and change the Chrome extension's settings
   autostart px autostart on                 start px and the UI at login, restarted if they die
   update   px update                        update px to the latest release
 

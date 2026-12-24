@@ -56,6 +56,10 @@ const defaultPort = 8090
 type daemonCfg struct {
 	Port     int  `json:"port"`
 	NoMirror bool `json:"no_mirror,omitempty"`
+	// The control port px ext uses, 0 while this px doesn't serve the Chrome
+	// extension, and the token it asks for.
+	ExtPort  int    `json:"ext_port,omitempty"`
+	ExtToken string `json:"ext_token,omitempty"`
 }
 
 func loadDaemon() daemonCfg {
@@ -264,7 +268,7 @@ leftover streams from a crash, then listens on 127.0.0.1:8090. Logs go
 to stderr.
 
 Flags:
-  --port N       port for this run (default 8090); the extension uses 8090
+  --port N       port for this run (default 8090); the extension follows it
   --no-mirror    don't mirror JS and HTML this run
 
 Examples:
@@ -330,12 +334,17 @@ func serve(port int, noMirror bool) error {
 		}
 		return usage("can't listen on 127.0.0.1:%d: %v", port, err)
 	}
-	if cfg.Port == 0 { // --port 0: the system picked it
-		cfg.Port = ln.Addr().(*net.TCPAddr).Port
-		if err := cfg.save(); err != nil {
-			rg.closeAll()
-			return err
-		}
+	cfg.Port = ln.Addr().(*net.TCPAddr).Port // --port 0: the system picked it
+	cln := listenControl()
+	if cln != nil {
+		cfg.ExtPort, cfg.ExtToken = cln.Addr().(*net.TCPAddr).Port, newToken()
+	}
+	if err := cfg.save(); err != nil {
+		rg.closeAll()
+		return err
+	}
+	if cln != nil {
+		go http.Serve(cln, newControl(cfg.ExtPort, cfg.Port, cfg.ExtToken))
 	}
 	p := newProxy(cfg.Port, ca, rg)
 	p.serve(ln)
@@ -357,7 +366,7 @@ already runs, prints the same. One px serves every target on 127.0.0.1:8090;
 px target add NAME adds one, even while px runs.
 
 Flags:
-  --port N       port for this run (default 8090); the extension uses 8090
+  --port N       port for this run (default 8090); the extension follows it
   --no-mirror    don't mirror JS and HTML this run
 
 Examples:
@@ -471,6 +480,9 @@ func printStarted(cfg daemonCfg, pid int) {
 	}
 	stdout.printf("run: eval \"$(px env -t %s --label me)\"\n", example)
 	updateNote()
+	if cfg.ExtPort == 0 && extPort() != "" {
+		note("%s", extOff())
+	}
 	if _, err := os.Stat(filepath.Join(home(), "instances")); err == nil {
 		note("some old instances weren't moved to targets: see %s", filepath.Join(home(), "px.log"))
 	}

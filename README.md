@@ -254,6 +254,25 @@ in a px profile, since both set Chrome's proxy. A changed target or label
 applies at the next request: the extension names the proxy host after them,
 so Chrome's cache of proxy credentials never sends the old pair.
 
+You or an agent can change the same settings from a shell while px runs:
+
+```sh
+px ext                                      # connected profiles and their settings
+px ext set --label bob                      # with one profile connected
+px ext set 3fa9 --target acme --proxy on    # with several, by id or label
+```
+
+It returns once the extension has applied the change. Pages already streaming
+keep the old label until they reload, and px says how many there are. The
+extension reaches px on `127.0.0.1:8089`, where px also tells it the proxy's
+port, so `px start --port N` needs no change in Chrome. Only a px in `~/.px`
+listens there, and `px start` says so when it can't. `px ext` uses a token in
+`~/.px/px.json` (mode 0600), so web pages and other users can't use it. The
+extension itself trusts whatever program holds port 8089: on a computer you
+share, another user's program that takes it before px does can redirect or
+switch off the profile. After updating px, `git pull` the clone and reload the
+extension in `chrome://extensions`.
+
 ## The web page
 
 `px ui --open` starts a read-only page on `http://127.0.0.1:8091` (detached

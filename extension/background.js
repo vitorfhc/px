@@ -2,9 +2,9 @@
 // target and label; off clears the setting. With fallback ticked, the
 // profile browses directly while px doesn't answer.
 importScripts("names.js");
-// testPort has no field: gate 4 runs px on another port. The old popup's
-// per-profile "port" is dropped, as px listens on 8090 only.
-const defaults = { on: true, testPort: 8090, fallback: false, target: "" };
+// px names its proxy's port on the control port (connect, below); until it
+// has, 8090 is px's default. The old popup's per-profile "port" is dropped.
+const defaults = { on: true, proxyPort: 8090, fallback: false, target: "" };
 // cyrb53, a 53-bit string hash, in base 36.
 const hash = (str) => {
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
@@ -18,14 +18,14 @@ const hash = (str) => {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 };
 const settings = async () => {
-  const s = { ...defaults, ...(await chrome.storage.local.get(["on", "testPort", "fallback", "target"])) };
+  const s = { ...defaults, ...(await chrome.storage.local.get(["on", "proxyPort", "fallback", "target"])) };
   // Chrome caches proxy credentials per proxy host:port and only asks again
   // after a 407, so a new label would never be sent. The proxy's name comes
   // from the target and label (pHASH.localhost always means loopback), so
   // each pair has its own cached credentials and a changed one gets a fresh
   // host. Back to an old pair, its cache holds just that pair.
   const label = await savedLabel();
-  return { ...s, port: s.testPort, label, host: `p${hash(`${s.target}\0${label}`)}.localhost` };
+  return { ...s, port: s.proxyPort, label, host: `p${hash(`${s.target}\0${label}`)}.localhost` };
 };
 chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove("port"));
 
@@ -60,14 +60,50 @@ async function applyNow() {
   });
   if (s.on && s.fallback) (await chrome.alarms.get("check")) ?? chrome.alarms.create("check", { periodInMinutes: 0.5 });
   else await chrome.alarms.clear("check");
+  await report();
 }
 // One apply at a time; calls made while one waits share it.
 let last = Promise.resolve(), next = null;
 const apply = () => (next ??= last.then(() => { next = null; return (last = applyNow().catch(console.error)); }));
 
 chrome.storage.onChanged.addListener(apply);
-chrome.alarms.onAlarm.addListener(apply);
+chrome.alarms.onAlarm.addListener((a) => (a.name === "connect" ? connect() : apply()));
 apply();
+
+// px's control port, the same whatever port its proxy has. On it px names the
+// proxy's port, and px ext reads and changes this profile's settings. Without
+// it, as with an older px, everything else works the same.
+const controlPort = 8089;
+let socket = null, queue = Promise.resolve();
+function connect() {
+  if (socket) return;
+  const s = (socket = new WebSocket(`ws://127.0.0.1:${controlPort}/ext`));
+  // One change at a time, so each answer shows its own change.
+  s.onmessage = (e) => { queue = queue.then(() => change(JSON.parse(e.data), s)).catch(console.error); };
+  s.onclose = () => { socket = null; setTimeout(connect, 1000); };
+}
+async function change({ id, set, proxyPort }, from) {
+  if (!set && !proxyPort) return; // px's ping, which keeps this worker running
+  await chrome.storage.local.set(set ?? { proxyPort });
+  await apply();
+  await report(id, from); // not to a px that started since: it numbers its own changes
+}
+// A random id that stays when the label changes, so px ext can name the profile.
+let profileRead = null;
+const profileId = () => (profileRead ??= chrome.storage.local.get("profile").then(async ({ profile }) => {
+  if (!profile) await chrome.storage.local.set({ profile: (profile = crypto.randomUUID().slice(0, 4)) });
+  return profile;
+}));
+async function report(id, to = socket) {
+  const { on, fallback, target, label } = await settings();
+  const state = { id, profile: await profileId(), on, fallback, target, label, badge: await chrome.action.getBadgeText({}) };
+  if (to?.readyState === WebSocket.OPEN) to.send(JSON.stringify(state));
+}
+// Chrome starts no worker by itself when it opens, and stops an idle one, its
+// timers with it: these start it.
+chrome.runtime.onStartup.addListener(connect);
+chrome.alarms.get("connect").then((a) => a ?? chrome.alarms.create("connect", { periodInMinutes: 0.5 }));
+connect();
 
 // With fallback, a request px couldn't take checks px again, and a page load
 // that failed that way loads again, directly once px is found down. While
@@ -79,7 +115,7 @@ chrome.webRequest.onErrorOccurred.addListener(async (d) => {
   await apply();
   if (direct && d.type === "main_frame" && d.method === "GET" && d.tabId >= 0) chrome.tabs.update(d.tabId, { url: d.url });
 }, { urls: ["<all_urls>"] });
-chrome.webRequest.onBeforeRequest.addListener(() => { direct && apply(); }, { urls: ["<all_urls>"], types: ["main_frame"] });
+chrome.webRequest.onBeforeRequest.addListener(() => { connect(); direct && apply(); }, { urls: ["<all_urls>"], types: ["main_frame"] });
 
 // The target is the proxy username and the label the password. With no
 // target the request is cancelled. Each request id is answered once, then

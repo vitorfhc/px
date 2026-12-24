@@ -47,7 +47,7 @@ These numbers come from 14 real projects in another proxy (36 GB). The budgets b
 
 These were settled with the user. Do not reopen them.
 
-1. **One daemon, one port, a store per target.** px runs once per `PX_HOME`, on `127.0.0.1:8090`, and serves every target. Each target has a name and a folder holding everything about it. A Chrome profile serves one target. (Until 2026-12-12 px ran one daemon per target on its own port; the user changed this so clients deal with one port.)
+1. **One daemon, one port, a store per target.** px runs once per `PX_HOME`, on `127.0.0.1:8090`, and serves every target. Each target has a name and a folder holding everything about it. A Chrome profile serves one target. (Until 2026-12-12 px ran one daemon per target on its own port; the user changed this so clients deal with one port. Since 2026-12-24 the Chrome extension also has a control port, `127.0.0.1:8089`: clients still send traffic to one port.)
 2. **Target and label in the proxy credentials.** The proxy username is the target and the password is the label. The target picks the store; the label says who sent a request, and tells browsers, accounts or test runs apart within a target (account isolation, separate tests). px answers 407 to a client that sends no credentials, a target it doesn't have, or a bad label. The Chrome extension sends its profile's target and label, which stay fixed until Chrome restarts.
 3. **Store everything in full, losslessly.** No size cap and no skipped types. Bodies are stored as the wire bytes: after chunked transfer decoding, before content decoding (still gzip, br or zstd). Each distinct body is stored once, keyed by SHA-256 and zstd-compressed. px decodes for display and search.
 4. **WebSockets** pass through, and every frame is recorded.
@@ -69,7 +69,7 @@ These were settled with the user. Do not reopen them.
 ```
 ~/.px/ca/ca.crt ca.key leaf.key      CA, and one key shared by all leaf certs (keys 0600)
 ~/.px/lock                           flock held by the daemon (its pid inside); holding it is what "running" means
-~/.px/px.json                        the last run: port, no_mirror
+~/.px/px.json                        the last run: port, no_mirror, ext_port and ext_token (keys px ext; mode 0600)
 ~/.px/px.log
 ~/.px/targets/<name>/target.json     mirror dir; the file is what makes a target
 ~/.px/targets/<name>/px.db           traffic and mirror tables
@@ -89,7 +89,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 ## Proxy
 
 **Listener and requests to px itself**
-- Listen only on `127.0.0.1:8090` (8080 is Caido's default). `--port N` on `start` or `serve` changes it for that run only, for tests and clashes; px.json records it so CLI commands find the daemon, and the extension stays on 8090.
+- Listen only on `127.0.0.1:8090` (8080 is Caido's default). `--port N` on `start` or `serve` changes it for that run only, for tests and clashes; px.json records it so CLI commands find the daemon, and the extension follows it over the control port.
 - A port that won't bind is an error: `px: port 8090 is in use: px ps, or px start --port N`, exit 2. px never moves to another port by itself.
 - `serve` writes px.json with its port as soon as it holds the lock, so `px env` and a second `px start` never hand out the last run's port while targets open; `px start` prints only once px answers. It opens every target before listening (store, writer, mirror). A target that fails to open is logged and skipped, so one broken target doesn't stop the others; its requests get 502 with the error. A target added while px runs opens at its first request; a name with no folder isn't remembered, so `px target add` needs no restart.
 - The daemon ignores `HTTP(S)_PROXY` and similar variables, so its own upstream traffic never loops back into px.
@@ -273,6 +273,8 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **`--ws`** lists frames one per line (direction, time offset, opcode, length, payload), and the whole output obeys `--max`. To keep every frame: `px show ID --ws --max 999999999 > frames.txt`.
 
+`px ext` lists the connected Chrome profiles (`PROFILE  TARGET  LABEL  PROXY  FALLBACK  BADGE`), and `px ext set [PROFILE] [--target T] [--label L] [--proxy on|off] [--fallback on|off]` changes one: see **Control port** under Chrome extension. PROFILE is its id or label, needed only when several are connected. `-t` and `PX_TARGET` don't reach it: `-t` is exit 2, so a target meant for reading can't move the user's browser. Exit 2 means nothing changed; exit 1, that the extension didn't confirm. After a change it says how many requests are still open under the old target and label.
+
 ## Mirror (on by default)
 
 **Input**
@@ -363,7 +365,7 @@ It drops Caido's list of entries, its colors, its port auto-detect, its host fie
 
 The px extension:
 
-- MV3, plain JS, no build step, at most about 170 lines including the popup.
+- MV3, plain JS, no build step, at most about 260 lines including the popup.
 - Permissions: `proxy`, `webRequest`, `webRequestAuthProvider`, `storage` and `alarms`; host permission `<all_urls>`.
 - **Popup:**
   - the target, checked against the target rule as it is typed. A new profile has none;
@@ -371,12 +373,19 @@ The px extension:
   - an on/off switch, on by default;
   - "Browse directly while px isn't running", off by default.
 
-  There is no port field: the proxy is `127.0.0.1:8090`. A `testPort` key in storage overrides it, for gate 4; on install or update the extension removes the `port` key the old popup saved per profile. When the popup opens, and as the target is typed, it calls `GET http://127.0.0.1:8090/` and shows `px target acme on 127.0.0.1:8090`, `px has no target acme: px target add acme`, `type a target: px ps lists them`, or `nothing answers on 127.0.0.1:8090: run px start`.
+  There is no port field: px names its proxy's port over the control port, and until it has, the port is 8090. On install or update the extension removes the `port` key the old popup saved per profile. The popup follows storage while it is open, so a change from `px ext` shows at once; it waits for a pause in typing and leaves a field that isn't valid yet. When the popup opens, and as the target is typed, it calls `GET http://127.0.0.1:8090/` and shows `px target acme on 127.0.0.1:8090`, `px has no target acme: px target add acme`, `type a target: px ps lists them`, or `nothing answers on 127.0.0.1:8090: run px start`.
 - **Background:**
   - Sets the proxy as above, with no bypass list, since Chrome already sends loopback addresses direct.
   - Off is `chrome.proxy.settings.clear({scope: "regular"})`. Caido's `{mode: "system"}` would override another proxy extension and leave it showing ON while traffic goes direct.
   - Answers `webRequest.onAuthRequired` (`asyncBlocking`) only when `isProxy` is true and the challenger is `127.0.0.1:PORT`, with `{username: target, password: label}`. With no target it cancels, so pages fail and nothing goes around px. It answers each request id once, then cancels, so a rejected target or label can't loop.
   - **Fallback**, only while on and "browse directly" is ticked: when `GET http://127.0.0.1:PORT/` doesn't return px's answer within 2 s, the extension clears the proxy setting, so the profile browses directly and px sees nothing. It checks when the setting changes or the worker starts, when a request fails with `net::ERR_PROXY_CONNECTION_FAILED` (a failed `GET` page load is then reloaded directly), on each page load while direct, and every 30 s (`chrome.alarms`). The page load that finds px back still goes direct; the next request goes through px. Unticked, a stopped px makes pages fail, so nothing goes around px unseen.
+- **Control port:** px listens on `127.0.0.1:8089` too, always the same, so the extension finds px whatever port its proxy has, without scanning (another local program could answer a scan).
+  - The extension keeps one WebSocket to `/ext` there. px's first message names the proxy's port. The extension reports its settings and badge on connecting and after each change; it applies one change at a time and answers each once the new proxy setting is in place, so `px ext set` returns with the change live.
+  - Settings live only in the extension's storage. px keeps no copy on disk and queues nothing: with px stopped or the profile not connected, `px ext set` fails and says why. Changes set absolute values, so repeating one is safe.
+  - Each profile has a random four-digit hex id, kept in its storage, so a changed label doesn't change how `px ext` names it. A copied profile folder has the same id: `px ext` lists both, and `px ext set` refuses to pick one.
+  - It connects when Chrome starts, 1 s after the socket ends, on each page load, and every 30 s (`chrome.alarms`), since Chrome stops an idle worker. px's ping every 20 s keeps the worker running while connected. Without the control port, as with an older px, the rest of the extension works the same.
+  - px accepts the socket only from a `chrome-extension://` origin, which no page can send, and everything else only with the token in px.json and a loopback `Host`. A site under test can't switch off its own recording. The extension can't tell px from another local program that took 8089 first, and obeys it, as it would one on the proxy's port; the README says so.
+  - Only the px whose folder is `~/.px` listens there, so a px run for a test (another `PX_HOME`) can't take over the user's browser. `PX_EXT_PORT` picks another port for px's own tests. When the port is taken, px logs it and proxies as usual, and `px start` and `px ext` say where to look. A server on every address counts as holding it: macOS would let px bind beside it and take its local visitors.
 - **Storage:** `chrome.storage.local`, so each profile keeps its own target, label and switches.
 - **Target and label changes:** Chrome caches proxy credentials per proxy host and port, so the proxy host is named after a hash of the target and label, `pHASH.localhost` (always loopback): each pair has its own cached credentials, and a changed target or label applies at the next request, without restarting Chrome. The popup says so.
 - **Badge:** `ON` while traffic goes through px, `SET` while on with no target (pages fail), `DOWN` while the fallback browses directly (the tooltip says why), empty while off. Chrome fits only about four characters, so a label wouldn't fit.
@@ -429,7 +438,8 @@ The Go 1.27 standard library, plus:
 - `github.com/evanw/esbuild`
 - `golang.org/x/net` v0.45.0 or later (html only)
 - `github.com/go-git/go-git/v5`
-- **Tests only:** `github.com/coder/websocket` (a WebSocket peer with permessage-deflate) and `github.com/chromedp/chromedp` (drives Chrome for Testing in gate 4).
+- `github.com/coder/websocket` (the control port's server side, and a WebSocket peer with permessage-deflate in tests)
+- **Tests only:** `github.com/chromedp/chromedp` (drives Chrome for Testing in gate 4).
 
 Build with `CGO_ENABLED=0` into a single binary. Anything else needs the user's OK.
 
@@ -516,7 +526,7 @@ The proxy's unit tests run it in-process, so `-race` sees its goroutines: `//x`,
 - If a budget is missed, make one focused optimization pass. Then write the real number in BENCH.md, say it was missed, and move on. A near miss is a report, not a reason to keep tuning.
 
 **4. Real Chrome**
-- Use the private copy of Chrome for Testing at `.chrome/Google Chrome for Testing.app` in the repo (gitignored; copied from Playwright's cache, which other agents share). Branded Chrome 137 and later ignores `--load-extension`. Launch it with chromedp's exec allocator, a new temporary `--user-data-dir` per run and `--remote-debugging-port=0`; never attach to a running browser, kill Chrome by name, or open URLs in the default browser. Drive it with chromedp: a temporary `--user-data-dir`, `--load-extension=extension`, and `--ignore-certificate-errors-spki-list=<px ca hash>`.
+- Use the private copy of Chrome for Testing at `.chrome/Google Chrome for Testing.app` in the repo (gitignored; copied from Playwright's cache, which other agents share). Branded Chrome 137 and later ignores `--load-extension`. Launch it with chromedp's exec allocator, a new temporary `--user-data-dir` per run and `--remote-debugging-port=0`; never attach to a running browser, kill Chrome by name, or open URLs in the default browser. Drive it with chromedp: a temporary `--user-data-dir`, `--load-extension` with a copy of `extension/` whose control port is the test px's, and `--ignore-certificate-errors-spki-list=<px ca hash>`.
 - Chrome sends loopback addresses direct and leaves name resolution to the proxy, so serve the test page on this Mac's non-loopback IP, or use a public SSE endpoint.
 - It shows:
   - a new profile has no target and a random `adjective_noun` label, and the extension is on with the fallback off; with no target the badge shows `SET`, the page doesn't load, and px records nothing;
@@ -524,6 +534,7 @@ The proxy's unit tests run it in-process, so `-race` sees its goroutines: `//x`,
   - with px stopped and the fallback off, a page fails with `ERR_PROXY_CONNECTION_FAILED` and the proxy stays set;
   - with the fallback on, a page loads directly while px is stopped (badge `DOWN`), the next page load after px starts sets the proxy again (badge `ON`), and a page load that fails because px stopped is reloaded directly;
   - the traffic carries the label;
+  - `px ext set` changes the target, label and proxy switch for the next request, the open popup follows, and an open stream keeps its label; twelve at once each get their own answer; and the extension comes back with its id and settings after px moves to another port and after Chrome stops its worker;
   - a page streaming SSE shows its tokens one by one while px records them.
 - Evidence in the reply: `px ls`, `px show --sse-text --sse-path …`, and a screenshot or timing log.
 - Never use the user's own Chrome, profiles or keychain.
