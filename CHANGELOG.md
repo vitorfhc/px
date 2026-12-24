@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/vitorfhc/px/compare/v0.2.1...v0.3.0) (2026-12-24)
+
+
+### Features
+
+* read and change the Chrome extension's settings with px ext ([dc28ae4](https://github.com/vitorfhc/px/commit/dc28ae4b8309165461340ea23be9a8b114ae8d02))
+
 ## [0.2.1](https://github.com/vitorfhc/px/compare/v0.2.0...v0.2.1) (2026-12-22)
 
 
