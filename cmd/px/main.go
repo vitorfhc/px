@@ -15,7 +15,7 @@ import (
 
 // version is the release px was built from. release-please bumps it in its
 // release PR, and release builds also set it with -ldflags "-X main.version=X.Y.Z".
-var version = "0.2.1" // x-release-please-version
+var version = "0.3.0" // x-release-please-version
 
 // exitError carries an exit code: 2 for usage and target errors.
 type exitError struct {
