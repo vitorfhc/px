@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/vitorfhc/px/compare/v0.3.0...v0.3.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* correct 24 bugs found in a review of the whole code base ([99501c6](https://github.com/vitorfhc/px/commit/99501c62b66c1db75b3dee00745c2867d89ca2bd))
+
 ## [0.3.0](https://github.com/vitorfhc/px/compare/v0.2.1...v0.3.0) (2026-12-24)
 
 
