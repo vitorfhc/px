@@ -342,7 +342,7 @@ const MAX_HL = 200000;
 let pretty = true, wrap = false;
 function bodyView(side) {
   const wrapEl = h('div');
-  if (side.frames) return framesView(side.frames, detailData.row.id);
+  if (side.frames) return framesView(side.frames, detailData.row.id, detailData.resp.frames_total);
   const b = side.b;
   if (!b || b.error) return h('div', 'text-[var(--dim)]', b?.error || 'No body.');
   if (b.binary) return h('div', 'text-[var(--dim)]', `Binary body, ${size(b.size || 0)}. Not shown. px body ID saves it.`);
@@ -398,11 +398,14 @@ function toggle(label, on, enabled, set) {
   b.onclick = () => { set(!on); renderDetail(true); };
   return b;
 }
-function framesView(frames, id) {
+function framesView(frames, id, total) {
   if (!frames.length) return h('div', 'text-[var(--dim)]', 'No frames recorded.');
   const box = h('div', 'mono text-[12px] select-text');
   if (frames.some((f) => f.truncated)) {
     box.append(h('div', 'mb-2 text-[var(--warn)] text-xs font-sans', `Frames cut at 4 KB. px show ${id} --ws --max N prints more.`));
+  }
+  if (total > frames.length) {
+    box.append(h('div', 'mb-2 text-[var(--warn)] text-xs font-sans', `First ${frames.length} of ${total} frames. px show ${id} --ws --max N prints more.`));
   }
   for (const f of frames) {
     box.append(h('div', 'flex gap-2 py-0.5 border-b border-[var(--line)]',

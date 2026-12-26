@@ -61,6 +61,7 @@ type mirror struct {
 	halting sync.Once
 	done    chan struct{}
 	repo    *git.Repository
+	pending map[string]change // changed files no commit holds yet; the committer's once it runs
 
 	mu      sync.Mutex
 	cur     map[string]string // path -> body hash it holds
@@ -88,7 +89,7 @@ func startMirror(tg *target, w *writer, db *sql.DB) (*mirror, error) {
 		return nil, err
 	}
 	m := &mirror{dir: dir, tgdir: tg.dir, w: w, exe: exe, changes: make(chan change, 1000),
-		stopc: make(chan struct{}), done: make(chan struct{}), cur: map[string]string{}, skipped: map[string]bool{}}
+		stopc: make(chan struct{}), done: make(chan struct{}), pending: map[string]change{}, cur: map[string]string{}, skipped: map[string]bool{}}
 	if m.root, err = os.OpenRoot(dir); err != nil {
 		return nil, err
 	}
@@ -140,21 +141,29 @@ func (m *mirror) open(name string, db *sql.DB) error {
 			return err
 		}
 	}
-	rows, err := db.Query("SELECT path, hash FROM static_files")
+	rows, err := db.Query(`SELECT path, hash, req_id, EXISTS(SELECT 1 FROM static_versions v
+		WHERE v.path=f.path AND v.req_id=f.req_id AND v.hash=f.hash) FROM static_files f`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var p, h string
-		rows.Scan(&p, &h)
+		var id int64
+		var committed bool
+		if err := rows.Scan(&p, &h, &id, &committed); err != nil {
+			return err
+		}
 		// Only what this folder holds: after --mirror moves it, or once it
 		// is deleted, a file whose body comes again is written again.
 		if _, err := m.root.Lstat(filepath.FromSlash(p)); err == nil {
 			m.cur[p] = h
+			if !committed { // px ended before the commit
+				m.pending[p] = change{path: p, id: id, hash: h}
+			}
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
 // pxRepo reports whether own marked the repo as px's.
@@ -479,21 +488,23 @@ func inlineScripts(b []byte) [][]byte {
 }
 
 // committer commits every changed file in one commit once nothing has
-// changed for 5 s, or 60 s after the first change.
+// changed for 5 s, or 60 s after the first change. Files a failed commit
+// held go into the next one, tried after 60 s if nothing changes.
 func (m *mirror) committer() {
 	defer close(m.done)
-	pending := map[string]change{}
 	var first, last time.Time
-	timer := time.NewTimer(time.Hour)
+	timer := time.NewTimer(5 * time.Second) // for what the last run left
 	flush := func() {
-		if len(pending) == 0 {
+		first = time.Time{}
+		if len(m.pending) == 0 {
 			return
 		}
-		if _, err := m.commit(pending); err != nil {
+		if _, err := m.commit(m.pending); err != nil {
 			log.Printf("mirror commit: %v", err)
+			timer.Reset(60 * time.Second)
+			return
 		}
-		pending = map[string]change{}
-		first = time.Time{}
+		m.pending = map[string]change{}
 	}
 	for {
 		select {
@@ -507,7 +518,7 @@ func (m *mirror) committer() {
 				first = now
 			}
 			last = now
-			pending[c.path] = c
+			m.pending[c.path] = c
 			due := last.Add(5 * time.Second)
 			if cap := first.Add(60 * time.Second); cap.Before(due) {
 				due = cap

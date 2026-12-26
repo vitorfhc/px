@@ -644,15 +644,19 @@ func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int, ma
 		}
 		return nil
 	}
-	isJSON := false
+	// A stream may mix the two, such as a "connected" before its JSON events: the
+	// larger part decides, and with --sse-path one JSON event is enough.
+	nJSON, nText := 0, 0
 	for _, e := range evs {
-		d := strings.TrimSpace(e.data)
-		if d != "" && d != "[DONE]" {
-			isJSON = (d[0] == '{' || d[0] == '[') && json.Valid([]byte(d))
-			break
+		switch d := strings.TrimSpace(e.data); {
+		case d == "" || d == "[DONE]":
+		case (d[0] == '{' || d[0] == '[') && json.Valid([]byte(d)):
+			nJSON++
+		default:
+			nText++
 		}
 	}
-	if !isJSON {
+	if nJSON == 0 || path == "" && nText > nJSON {
 		if path != "" {
 			note("the data isn't JSON, so --sse-path is ignored")
 		}
@@ -662,6 +666,9 @@ func showSSE(db *sql.DB, dir string, r *row, text bool, path string, max int, ma
 		}
 		stdout.printf("%s", cutBlock(out.String()+"\n", max))
 		return nil
+	}
+	if nText > 0 {
+		note("%s events aren't JSON and are left out: px show %d --sse", comma(nText), r.id)
 	}
 	type cand struct {
 		path   string

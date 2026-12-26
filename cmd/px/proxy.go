@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -138,6 +139,7 @@ func newProxy(port int, ca *authority, rg *registry) *proxy {
 		Proxy:                 nil,
 		DisableCompression:    true,
 		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       idleFor,
 		ExpectContinueTimeout: expectWait,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, CipherSuites: allSuites},
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -442,6 +444,7 @@ func (p *proxy) tunnelTransport(t *tunnel, sni, chosen string) *http.Transport {
 		DisableCompression:    true,
 		Protocols:             &protos,
 		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       idleFor,
 		ExpectContinueTimeout: expectWait,
 		DialTLSContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			if c := t.takeFirst(); c != nil {
@@ -454,6 +457,10 @@ func (p *proxy) tunnelTransport(t *tunnel, sni, chosen string) *http.Transport {
 		},
 	}
 }
+
+// idleFor is how long an upstream conn may sit idle. Closing a tunnel closes
+// only the conns idle by then: one with an h2 stream still open goes here.
+var idleFor = 90 * time.Second
 
 // parkFor is how long the handshake's upstream conn waits for the tunnel's
 // first request. A client that takes longer (Chrome's preconnects) costs one
@@ -533,8 +540,9 @@ func (p *proxy) dial(ctx context.Context, addr, host string) (net.Conn, error) {
 	local := host == "localhost" || host == "127.0.0.1" || host == "::1"
 	d := net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		h, _, _ := net.SplitHostPort(address)
-		ip := net.ParseIP(h)
-		if !local && ip != nil && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		ip, err := netip.ParseAddr(h) // takes a zone, as in fe80::1%lo0
+		ip = ip.Unmap()
+		if !local && (err != nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
 			return fmt.Errorf("px refuses %s for host %s: loopback, link-local and unspecified addresses are reached only as localhost, 127.0.0.1 or ::1", h, host)
 		}
 		return nil
@@ -965,6 +973,10 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 100 || resp.StatusCode > 999 { // WriteHeader panics on it
+		fail(fmt.Errorf("the server answered with status %03d, which isn't valid HTTP", resp.StatusCode))
+		return
+	}
 	ct := resp.Header.Get("Content-Type")
 	kind := "http"
 	if isSSE(ct) {
@@ -1030,8 +1042,13 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, t *tunnel) {
 		rec.state, rec.err = "error", rerr.Error()
 	}
 	end(times.String())
-	if rec.state == "done" {
+	switch rec.state {
+	case "done":
 		tg.mirrorJob(&rec, r.Header.Get("Sec-Fetch-Dest"))
+	case "error":
+		// The server broke off: end the client's body the same way. Returning
+		// would end it cleanly, as if this were all of it.
+		panic(http.ErrAbortHandler)
 	}
 }
 

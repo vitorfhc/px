@@ -144,14 +144,18 @@ func resolve() (*target, error) {
 		name = os.Getenv("PX_TARGET")
 	}
 	if name == "" {
-		list := listTargets()
-		switch len(list) {
+		list, bad := allTargets()
+		names := targetNames(list)
+		for _, b := range bad { // counted, so a broken one can't make another the only one
+			names = append(names, b.name)
+		}
+		switch len(names) {
 		case 0:
 			return nil, usage("no target yet: px target add NAME")
 		case 1:
-			name = list[0].name
+			name = names[0]
 		default:
-			return nil, usage("several targets (%s): add -t NAME", strings.Join(targetNames(list), ", "))
+			return nil, usage("several targets (%s): add -t NAME", strings.Join(names, ", "))
 		}
 	}
 	tg, err := loadTarget(name)
@@ -319,7 +323,11 @@ func serve(port int, noMirror bool) error {
 		return err
 	}
 	rg := newRegistry(noMirror)
-	for _, tg := range listTargets() {
+	list, bad := allTargets()
+	for _, b := range bad {
+		log.Printf("left out until it is fixed: %v", b.err)
+	}
+	for _, tg := range list {
 		// One broken target doesn't stop the others: its requests get 502
 		// with the error, and it opens once fixed.
 		if _, err := rg.get(tg.name); err != nil {
@@ -465,7 +473,9 @@ func lastLine(path string) string {
 
 func printStarted(cfg daemonCfg, pid int) {
 	stdout.printf("px on 127.0.0.1:%d, pid %d\n", cfg.Port, pid)
-	names := targetNames(listTargets())
+	list, bad := allTargets()
+	noteBad(bad)
+	names := targetNames(list)
 	example := "NAME"
 	if len(names) > 0 {
 		stdout.printf("targets: %s\n", strings.Join(names, ", "))
@@ -544,13 +554,13 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 		if len(args) > 0 {
 			return usage("px ps takes no arguments")
 		}
-		list := listTargets()
+		list, bad := allTargets()
 		if targetFlag != "" {
 			tg, err := loadTarget(targetFlag)
 			if err != nil {
 				return err
 			}
-			list = []*target{tg}
+			list, bad = []*target{tg}, nil
 		}
 		updateNote()
 		stdout.hint = "-t NAME for one target (ls " + shq(targetsDir()) + " names them all)"
@@ -559,8 +569,11 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 		} else {
 			stdout.printf("px stopped: px start\n")
 		}
+		noteBad(bad)
 		if len(list) == 0 {
-			note("no target yet: px target add NAME")
+			if len(bad) == 0 {
+				note("no target yet: px target add NAME")
+			}
 			return nil
 		}
 		stdout.printf("TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST\n")

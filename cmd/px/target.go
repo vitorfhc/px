@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -118,19 +119,42 @@ func (tg *target) tmp(id int64, ext string) string {
 	return filepath.Join(tg.dir, "tmp", strconv.FormatInt(id, 10)+ext)
 }
 
-// listTargets returns every target, by name.
+// listTargets returns every target it can read, by name.
 func listTargets() []*target {
+	list, _ := allTargets()
+	return list
+}
+
+// badTarget is a target whose target.json can't be read.
+type badTarget struct {
+	name string
+	err  error
+}
+
+// allTargets returns every target, by name, those it can't read apart.
+func allTargets() (list []*target, bad []badTarget) {
 	entries, _ := os.ReadDir(targetsDir())
-	var list []*target
 	for _, e := range entries {
 		if checkName(e.Name()) != nil {
 			continue
 		}
-		if tg, err := readTarget(e.Name()); err == nil {
+		tg, err := readTarget(e.Name())
+		switch {
+		case err == nil:
 			list = append(list, tg)
+		// A folder without the file, or a file such as .DS_Store, is no target.
+		case !errors.Is(err, errNoTarget) && !errors.Is(err, syscall.ENOTDIR):
+			bad = append(bad, badTarget{e.Name(), err})
 		}
 	}
-	return list
+	return list, bad
+}
+
+// noteBad says on stderr which targets a list leaves out.
+func noteBad(bad []badTarget) {
+	for _, b := range bad {
+		note("left out until it is fixed ({} gives the defaults): %v", b.err)
+	}
 }
 
 func targetNames(list []*target) []string {

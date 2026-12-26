@@ -115,13 +115,14 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
   - `Protocols` set to the protocol the server chose.
   - Its `DialTLSContext` returns the connection from the handshake the first time, then dials fresh, offering only that protocol.
 
-  It survives `Connection: close` and GOAWAY; binding one client connection per tunnel does not (shown in a test run). Call `CloseIdleConnections` when the tunnel ends. Don't use x/net/http2: Go 1.27 keeps its own h2 internally.
+  It survives `Connection: close` and GOAWAY; binding one client connection per tunnel does not (shown in a test run). Call `CloseIdleConnections` when the tunnel ends, and set `IdleConnTimeout` (90 s) on every upstream transport: that call skips a connection with an h2 stream still open, and nothing else would close it. Don't use x/net/http2: Go 1.27 keeps its own h2 internally.
 - **Failed dial:** finish the client handshake as http/1.1, or h2 for a client that offers only h2 (gRPC), and answer each request with a 502, recorded with state `error`, so dead hosts stay in history. On HTTP/1.1 the 502 carries `Connection: close`, so the client's next request opens a new tunnel. Each request dials again, offering the client's protocol, unless the last dial failed under a second ago (requests at once share one dial), so a host that comes back is reached in the same h2 tunnel.
 - **First request on the handshake's connection:** the client may send it after the server has closed that idle connection (Chrome preconnects; a server with a 1 s `ReadHeaderTimeout` against a client idle for 2 s gave `502 px: EOF`). Go retries only on connections it reused. Nothing reads the connection while it waits for that request, so px can't tell when it dies (the server's idle close, a network change): it waits 2 s, then px closes it and the first request dials anew. A client that takes longer pays one more dial; a connection that died waiting would cost a request px can't send twice. Within those 2 s, before the first request on h1, a 1 ms read tells whether the server has closed it; then px dials anew (an h2 server sends SETTINGS first, so h2 skips the check). When a request on that connection still fails before any response byte and px still has the whole request (no body, or a body not yet read), send it once more on a fresh connection, but only if it is idempotent or was never written, as Go does: a server may have acted on a POST before the connection broke. A request with a body counts as never written only until px begins to read that body: the transport sends the request's head before it reads the body, so after a read that gave no bytes (an empty body of unknown length, or one that fails at its first byte) the server may have the head, and only an idempotent request goes again.
 - **Dead pooled connections:** after a network change pooled upstream connections can be dead while Go still holds them, and Go's h2 client doesn't retry the failed write. When a request with no body fails with a write error, send it again if it is idempotent (GET, HEAD, OPTIONS, TRACE) or was never written. Only h2's `WroteRequest` trace proves the server has a request; h1 fires it before the flush. A write error can still come after the server has the request: the h2 read loop failing to ack a PING aborts every stream with that error. Each failure closes its connection and the next pooled one may be dead too, so try up to 6 more times. A request with a body gets the 502: px streamed its body and has nothing to replay. One exception: when no try got a connection, nothing of the request was sent (the handshake's h2 connection died in its 2 s and the preface failed to write, `px: write …: broken pipe`), so px sends it once more, body and all, on a connection it dials anew.
 - **The 502 for a request that failed upstream** has a one-line text body, `px: <the error>`, with ` (tried N times)` after it when px sent the request more than once, so a report of that page says whether px retried. It doesn't name px's version: a page's script can read this body, and the version would tell a hostile site which px its visitor runs. The record keeps the error alone.
+- **A status outside 100–999** gets the same 502, naming the status: Go's server panics when asked to write one.
 - **A failed request keeps its body** (Decision 3). The transport reads a body only as it sends it, and not at all after a failed dial, so before the 502 px reads the rest of the client's body into the record: for up to 2 s and 64 MB, so a slow or endless body can't hold the 502 back. A client still waiting for 100 Continue isn't asked for its body.
-- **Loopback and link-local:** refuse dials to them unless the requested host is literally `localhost`, `127.0.0.1` or `::1`. Behind a proxy, Chrome lets px resolve names, so without this a hostile page could reach the tester's local services through DNS rebinding.
+- **Loopback and link-local:** refuse dials to them unless the requested host is literally `localhost`, `127.0.0.1` or `::1`. Behind a proxy, Chrome lets px resolve names, so without this a hostile page could reach the tester's local services through DNS rebinding. The check is on the address dialed, in any form: with a zone too (`fe80::1%lo0`, as mDNS names give on macOS), and one that doesn't parse is refused.
 
 **Nothing changes in transit** (Decision 5). Go changes requests and responses unless told not to; the earlier review saw each of these.
 - The upstream gets:
@@ -145,6 +146,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - Forward every chunk and flush it as soon as it is read, for every response and not only SSE.
 - HTTP/1.1 requests use `ResponseController.EnableFullDuplex()`; h2 is full duplex already.
 - Response trailers are kept.
+- When the server breaks off mid-body, the row ends as `error` and px breaks off the client's body too (it closes the h1 connection, or resets the h2 stream), so a cut-off response never looks complete.
 - Body bytes go to the `.part` file inside the copy loop, and nothing in that loop waits on SQLite.
 
 **In-progress rows**
@@ -155,7 +157,8 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 **WebSockets** (an HTTP/1.1 Upgrade)
 - After `101`, relay the bytes both ways untouched while parsing frames for the record: direction, opcode, length, time and unmasked payload.
 - A side that ends cleanly half-closes the other side's write (FIN, or a TLS close_notify) while the other direction carries on, so a client can send its last frame, shut down its write and still get the reply. Both close once that direction ends too, or after 30 s without a byte.
-- permessage-deflate is decoded one direction at a time, in order, keeping the window. Chrome uses context takeover, so each message depends on the ones before.
+- permessage-deflate is decoded one direction at a time, in order, keeping the window. Chrome uses context takeover, so each message depends on the ones before. A message that inflates to more than 20 MB is recorded compressed, as it came: 1 MB can hold 1 GB, and a full disk stops px. px decodes on without storing it, up to 1 GB, to keep the window; past that, later messages in that direction are recorded compressed too.
+- A message the socket's end cuts short isn't recorded, and leaves nothing in `tmp/`.
 - px uses the standard h2 server, which does not advertise extended CONNECT, so Chrome opens WebSockets over HTTP/1.1.
 
 **Decoding** for display and search: gzip, deflate, br and zstd, including stacked encodings. A body that fails to decode is shown as bytes, with a note.
@@ -211,14 +214,14 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **Commands**
 
-`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`. Its API needs a token (in `ui.json`, 0600): the page takes it from the `?token=` link `px ui` prints, keeps it in `localStorage` and drops it from the address, and sends `Authorization: Bearer TOKEN` with each call. Not a cookie: cookies ignore the port, so every server on 127.0.0.1 the browser visits would get it. The page's own files hold no data and load without it. It opens each store with `openRead` per request and works with px stopped. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login (Linux: at boot, with linger) and restart them on failure, not after a clean stop.
+`px ui [serve|stop] [--port N] [--open]` runs a read-only viewer on `127.0.0.1:8091`, detached like `px start`, with its own lock (`~/.px/ui.lock`) and `ui.json`; GET only, and only for Host `127.0.0.1:PORT` or `localhost:PORT`. Its API needs a token (in `ui.json`, 0600): the page takes it from the `?token=` link `px ui` prints, keeps it in `localStorage` and drops it from the address, and sends `Authorization: Bearer TOKEN` with each call. Not a cookie: cookies ignore the port, so every server on 127.0.0.1 the browser visits would get it. The page's own files hold no data and load without it. It opens each store with `openRead` per request and works with px stopped. It shows a WebSocket's first 500 frames and says how many there are. `px autostart on|off|status` installs LaunchAgents (macOS) or systemd user units (Linux) that run `px serve` and `px ui serve` at login (Linux: at boot, with linger) and restart them on failure, not after a clean stop.
 
 | Command | Does |
 |---|---|
 | `px start [--port N] [--no-mirror]` | Runs `serve` detached (logging to `~/.px/px.log`), waits until it listens, and prints: address, pid, targets, mirror on or off, and the `px env` line to run. If px is already running, prints the same and exits 0. If `serve` exits before it listens, prints the last line of px.log and exits 2 |
 | `px serve [same flags]` | The same, in the foreground (for launchd, tmux or tests). Takes `~/.px/lock`, or exits 2 if another process holds it |
 | `px stop` | SIGTERM to the lock holder, then waits for every target's flush. Requests still in flight end as `aborted`. It stops every target, so its help says to stop px only if you started it |
-| `px ps` | A first line saying whether px runs (address, pid), then one line per target: name, requests, store size, mirror files, dropped mirror jobs, last request time |
+| `px ps` | A first line saying whether px runs (address, pid), then one line per target: name, requests, store size, mirror files, dropped mirror jobs, last request time. stderr names each target whose `target.json` can't be read, as `px start` and px.log do, and such a target still counts when a command without `-t` looks for the only one |
 | `px target add NAME [--mirror DIR]` | Creates the target's folder, `target.json` and an empty store. A running px takes it at its first request. On an existing target, `--mirror` is saved and applies when px next opens it |
 | `px env [--label L]` | `export` lines: `http_proxy`, `https_proxy`, `HTTP_PROXY` and `HTTPS_PROXY` with the target and label as credentials (`http://TARGET:LABEL@127.0.0.1:8090`); `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1,::1`; `NODE_USE_ENV_PROXY=1`; `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` set to the CA; `PX_TARGET` and `PX_LABEL`. The target comes from `-t`, `PX_TARGET` or the only one, and must exist; px must be running. Without `--label` it keeps a valid `PX_LABEL`, else picks a random `adjective_noun` like the extension's (`brave_otter`) and names it on stderr: `px: label brave_otter, picked at random: pass --label brave_otter to keep it`. On any error it also prints `false` on stdout, so `eval "$(px env …)" && curl …` stops instead of sending around px (a failed command substitution leaves `eval` an empty string, which succeeds). `--help` says that Java tools can't be labeled (Java refuses Basic auth on CONNECT) and that Go tools need `SSL_CERT_FILE` or their own `-k` |
 | `px ca [--import CERT KEY]` | Prints the CA path, the leaf SPKI hash, the macOS trust command (`security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db …`) and the command that removes the cert with its trust (`security delete-certificate -t -Z <SHA-256> ~/Library/Keychains/login.keychain-db`; `remove-trusted-cert` would leave the cert behind), without running either. `--import` checks that the key matches and the cert is a CA, and says it applies from the next start |
@@ -227,7 +230,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 | `px body ID [--req] [--raw]` | The whole body on stdout, decoded unless `--raw`, for piping into a file, jq or rg |
 | `px curl ID [--direct] [--config FILE]` | An equivalent curl command (see below) |
 | `px hosts [filters] [--limit N]` | Distinct hosts with count and last time seen, highest count first |
-| `px prune (--before DUR\|TIME \| filters) [--dry-run]` | Only while px is stopped (it holds `~/.px/lock` meanwhile, so px can't start). Deletes matching requests, their headers and frames, then any body file nothing uses anymore. Prints counts and bytes freed. Requires `--before` or at least one filter |
+| `px prune (--before DUR\|TIME \| filters) [--dry-run]` | Only while px is stopped (it holds `~/.px/lock` meanwhile, so px can't start). Deletes matching requests, their headers and frames, the bodies `px stop` left for them in `tmp/`, then any body file nothing uses anymore; if the list of those in use can't be read to its end, it deletes nothing. Prints counts and bytes freed. Requires `--before` or at least one filter, and refuses a flag given an empty value, as an unset shell variable gives |
 | `px update [--check]` | Moves px to the latest release, by how it was installed: a release binary is replaced after its `checksums.txt` entry matches; a `go install` build is reinstalled at the latest tag; a clone build (clean tree, on a branch with an upstream) runs `git pull --ff-only` and `go install ./cmd/px` there, so it gets that branch, not the tag. Fails when `go install` writes a different file than the running px. `--check` only reports and exits 10 when an update exists. A running px keeps the old version until `px stop && px start`. The daemon looks up the latest release at most daily (`~/.px/latest.json`, no command waits on the network) and `px ps` and `px start` print one stderr line when it is newer, at most once a day per version; `PX_NO_UPDATE_CHECK=1` disables both |
 | `px static ls [--host RE] [--path RE] [--limit N]` | Mirrored files: path (relative to the mirror folder, which stderr names), current request id, number of versions, URL last |
 | `px static info FILE\|URL [--limit N]` | One file (see Mirror) |
@@ -238,10 +241,12 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - The body goes inline only if it is text of at most 2,000 characters whose only control characters are `\n` and `\t`. Otherwise it is saved to `exports/<id>.body` and referenced by absolute path, because an agent retyping a multipart body loses the CRs.
 - By default the command goes through px to this target with the caller's label (`PX_LABEL`, else `curl`) and `-k`.
 - `--direct` drops the proxy for a portable PoC.
+- A HEAD that had a body replays with `-X HEAD`, since curl refuses `--head` with a body; stderr says curl may then wait for a response body.
 - A target that ends in a bare `?` (`/a?`) replays as `/a`: rows keep the path and the query, not whether a `?` came with no query, and keeping it would change the schema of every store. That's accepted.
 - `--config FILE` writes a curl config instead, for `curl -K`: the proxy, `-k`, and the same headers minus `Content-Type` and `Cookie`.
-  - The cookies go to a jar, `FILE.jar`, in Netscape format: the request's host, path `/`, secure for https, and session expiry.
+  - The cookies go to a jar, `FILE.jar`, in Netscape format: the host (the `Host` header's when it differs from the URL's, since curl picks cookies by that), path `/`, secure for https, and session expiry.
   - The config both reads the jar (`cookie = "FILE.jar"`) and updates it (`cookie-jar = "FILE.jar"`). Cookies the server sets or rotates then carry over to the next replay; this Mac's curl 8.7.1 showed it.
+  - A jar can't hold every `Cookie` header: curl keeps one cookie per name here, writes `flag` as `flag=`, sends `__Host-` and `__Secure-` ones over https only, and drops cookies with a tab, over 150, or over about 5,000 characters each or 8,190 in all. Then stderr says the replay sends others, and names `px curl ID`.
   - Its help says to add `-H 'Content-Type: …'` with `-d`, because curl otherwise sends form-urlencoded.
 
 **Filters**, all of which must match:
@@ -249,8 +254,8 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - `--status`, `--label`: the whole value (`--status '5..'`).
 - `--path`, `--not-path`: an unanchored search, which matches if it matches the path alone or the path with its query.
 - `--ct`: an unanchored search of the response content type.
-- `--since`, `--until`: a duration such as `10m`, or RFC 3339.
-- `--req RE`, `--resp RE`: the decoded headers and body. Each body hash is decoded once per query, and the scan stops at `--limit`. They don't search WebSocket frames, and `ls --help` says so.
+- `--since`, `--until`: a duration back from now such as `10m`, or RFC 3339. A negative duration is an error, here and in `px prune --before`, where a time in the future would match everything.
+- `--req RE`, `--resp RE`: the decoded headers and body. Each body hash is decoded once per side and query, and the scan stops at `--limit`. They don't search WebSocket frames, and `ls --help` says so.
 - `--sse` (the response Content-Type is `text/event-stream`), `--ws`, `--pending`.
 
 **`ls` line**, cut to 160 characters with the URL last, so the cut trims the URL:
@@ -261,12 +266,12 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 - When a row's state isn't `done`, the line shows the state (`pending`, `aborted`, `error`) in place of the duration, so px's own 502 for a failed dial isn't mistaken for the server's.
 - stderr then says, for example, `20 shown (newest first). More: --before-id 4790`.
-- `--follow DUR` prints matching rows as each reaches a final state, polling `seq`. It starts from `--after-id`, printing first the rows already final after that id, or else from the moment the command started. It exits after DUR or `--limit` rows. Agents note the newest id before asking for a click, since the click may come before their next command.
+- `--follow DUR` prints matching rows as each reaches a final state, polling `seq`. It starts from `--after-id`, printing first the rows already final after that id (0 for all of them), or else from the moment the command started. It exits after DUR or `--limit` rows. Agents note the newest id before asking for a click, since the click may come before their next command.
 
 **SSE**
 - `--sse` prints one line per event: number, time offset, `event=`, `id=` and data. Event lines aren't cut at 160; the whole output obeys `--max`.
 - `--sse-text` joins the events' text:
-  - when the data fields aren't JSON, it joins them as they are;
+  - when the data fields aren't JSON, it joins them as they are. In a stream that mixes the two, such as a `connected` before JSON events, the larger part decides, and with `--sse-path` one JSON event is enough; stderr counts the events left out;
   - when they are JSON, it joins the string values at `--sse-path` (a key path with array indices ignored, such as `choices.delta.content`);
   - without `--sse-path`, it lists the candidate paths instead, longest total first and cut like a list, each with its event count, total length and a 60-character preview, and guesses nothing. A wrong guess (thinking text, padding fields) would look like the model's reply.
 - `--help` gives the fallback: `px body ID | sed -n 's/^data: //p' | jq`.
@@ -338,6 +343,7 @@ static/
 - Except on Windows, px sets `core.protectNTFS = false` in the mirror, so go-git takes names only Windows reserves, such as `aux.js` or a host `con.example.com`.
 - When no mirror file has changed for 5 s, or at most 60 s after the first change, commit every changed file in one commit, with `AddWithOptions{SkipStatus: true}` per path. Without SkipStatus, go-git re-hashes the whole worktree on each Add. A path go-git refuses is logged, counted and left out, so it can't keep the others out.
 - The commit message lists each path with its px request id.
+- A failed commit is tried again with the next change, or after 60 s. When px ends before a commit, killed for one, the next start commits every file whose current request has no row in `static_versions`.
 - Every file is versioned, pages and inline scripts included. Record each version in `static_versions` with its commit hash.
 
 **`px static info FILE|URL`** prints:

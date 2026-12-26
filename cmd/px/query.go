@@ -137,6 +137,9 @@ type where struct {
 	hostRE, notHostRE *regexp.Regexp
 }
 
+// pathQuery is a row's path with its query, if it has one.
+const pathQuery = "path||CASE query WHEN '' THEN '' ELSE '?'||query END"
+
 func (f *filters) build() (*where, error) {
 	w := &where{}
 	add := func(flag, pattern, wrap, expr string) error {
@@ -166,8 +169,8 @@ func (f *filters) build() (*where, error) {
 		add("method", f.method, `(?i)^(?:%s)$`, "px_re(?, method)"),
 		add("status", f.status, `^(?:%s)$`, "px_re(?, status)"),
 		add("label", f.label, `^(?:%s)$`, "px_re(?, label)"),
-		add("path", f.path, `%s`, "px_re(?, path, path||'?'||query)"),
-		add("not-path", f.notPath, `%s`, "NOT px_re(?, path, path||'?'||query)"),
+		add("path", f.path, `%s`, "px_re(?, path, "+pathQuery+")"),
+		add("not-path", f.notPath, `%s`, "NOT px_re(?, path, "+pathQuery+")"),
 		add("ct", f.ct, `(?i)%s`, "px_re(?, ctype)"),
 	} {
 		if e != nil {
@@ -324,7 +327,7 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 }
 
 // bodyMatch checks a side's headers, then its decoded body, decoding each
-// body hash once per query.
+// body hash once per side and query: each side has its own pattern.
 func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cache map[string]bool) bool {
 	if re == nil {
 		return true
@@ -339,7 +342,7 @@ func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cach
 	if hash == "" {
 		return false
 	}
-	key := hash + "\x00" + cenc
+	key := strconv.Itoa(side) + hash + "\x00" + cenc
 	if m, ok := cache[key]; ok {
 		return m
 	}
@@ -433,7 +436,8 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		if *after > 0 && *before > 0 { // the ids between them, oldest first
+		hasAfter := isSet(fs, "after-id") // 0 is the id before the first
+		if hasAfter && *before > 0 {      // the ids between them, oldest first
 			w.conds = append(w.conds, "id < ?")
 			w.args = append(w.args, *before)
 		}
@@ -448,10 +452,13 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		defer db.Close()
 		p := &lsPrinter{json: *asJSON, ids: *ids, now: time.Now()}
 		if *follow > 0 {
+			if !hasAfter {
+				*after = -1
+			}
 			return followRows(db, tg.dir, f, w, *after, *limit, *follow, p)
 		}
 		bound, asc := *before, false
-		if *after > 0 {
+		if hasAfter {
 			bound, asc = *after, true
 		}
 		n, last := 0, int64(0)
@@ -535,7 +542,8 @@ func clock(ms int64, now time.Time) string {
 	return t.Format("01-02 15:04")
 }
 
-// followRows prints matching rows as they reach a final state, polling seq.
+// followRows prints matching rows as they reach a final state, polling seq:
+// first those already final after id after, unless that is -1.
 func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit int, dur time.Duration, p *lsPrinter) error {
 	w.matchHosts()
 	deadline := time.Now().Add(dur)
@@ -574,7 +582,7 @@ func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit
 		return nil
 	}
 	start := seq
-	if after > 0 {
+	if after >= 0 {
 		if err := emit("id > ? AND seq > 0 AND seq <= ? ORDER BY id", after, start); err != nil {
 			return err
 		}

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"flag"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -39,6 +42,16 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		}
 		if *before == "" && !f.any() {
 			return usage("px prune needs --before or a filter: px prune --before 7d")
+		}
+		// An empty value counts as not given, which here deletes more than asked.
+		empty := ""
+		fset.Visit(func(fl *flag.Flag) {
+			if fl.Value.String() == "" {
+				empty = fl.Name
+			}
+		})
+		if empty != "" {
+			return usage("--%s is empty, perhaps an unset shell variable: give it a value or leave it out", empty)
 		}
 		w, err := f.build()
 		if err != nil {
@@ -125,41 +138,25 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		if err != nil {
 			return err
 		}
-		next := func() string {
-			if rows.Next() {
-				var h string
-				rows.Scan(&h)
-				return h
-			}
-			return "\xff"
-		}
-		used := next()
-		var unused []string
-		var freed int64
-		bodies := filepath.Join(tg.dir, "bodies")
-		err = filepath.WalkDir(bodies, func(p string, d fs.DirEntry, err error) error {
-			if p == bodies && errors.Is(err, fs.ErrNotExist) { // px never opened the target: no body files
-				return nil
-			}
-			if err != nil || d.IsDir() {
-				return err
-			}
-			hash, ok := strings.CutSuffix(d.Name(), ".zst")
-			for ok && used < hash {
-				used = next()
-			}
-			if ok && used == hash {
-				return nil
-			}
-			if info, err := d.Info(); err == nil {
-				freed += info.Size()
-			}
-			unused = append(unused, p)
-			return nil
-		})
+		unused, freed, err := unusedBodies(filepath.Join(tg.dir, "bodies"), rows)
 		rows.Close()
 		if err != nil {
 			return err
+		}
+		// Bodies px stop left in tmp/, which the next start would store again.
+		parts, _ := os.ReadDir(filepath.Join(tg.dir, "tmp"))
+		for _, e := range parts {
+			n, _, _ := strings.Cut(e.Name(), ".")
+			id, err := strconv.ParseInt(n, 10, 64)
+			if err != nil {
+				continue
+			}
+			if _, ok := slices.BinarySearch(ids, id); ok {
+				if info, err := e.Info(); err == nil {
+					freed += info.Size()
+				}
+				unused = append(unused, filepath.Join(tg.dir, "tmp", e.Name()))
+			}
 		}
 		verb, freedVerb := "deleted", "freed"
 		if *dry {
@@ -178,4 +175,44 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		stdout.printf("%s %s in %s body files\n", freedVerb, size(freed), comma(len(unused)))
 		return nil
 	}
+}
+
+// unusedBodies walks the body files beside rows, the hashes in use in order,
+// and returns the files no row names and their size. A read error ends rows as
+// its last row does, so it fails here: the files after it may be in use.
+func unusedBodies(bodies string, rows *sql.Rows) ([]string, int64, error) {
+	var rerr error
+	next := func() string {
+		var h string
+		if rerr == nil && rows.Next() {
+			if rerr = rows.Scan(&h); rerr == nil {
+				return h
+			}
+		}
+		return "\xff"
+	}
+	used := next()
+	var unused []string
+	var freed int64
+	err := filepath.WalkDir(bodies, func(p string, d fs.DirEntry, err error) error {
+		if p == bodies && errors.Is(err, fs.ErrNotExist) { // px never opened the target: no body files
+			return nil
+		}
+		if err != nil || d.IsDir() {
+			return err
+		}
+		hash, ok := strings.CutSuffix(d.Name(), ".zst")
+		for ok && used < hash {
+			used = next()
+		}
+		if ok && used == hash {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			freed += info.Size()
+		}
+		unused = append(unused, p)
+		return nil
+	})
+	return unused, freed, errors.Join(err, rerr, rows.Err())
 }

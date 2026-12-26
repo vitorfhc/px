@@ -173,11 +173,14 @@ func curlCmdFrom(db *sql.DB, dir string, r *row, proxy, config, pipe string) (st
 	}
 	method := ""
 	switch {
-	case r.method == "HEAD":
+	case r.method == "HEAD" && data == "":
 		method = "--head"
 	case r.method == "GET" && data == "", r.method == "POST" && data != "":
 	default:
 		method = "-X " + sq(r.method)
+	}
+	if r.method == "HEAD" && data != "" { // curl takes --head or a body, not both
+		notes = append(notes, "curl may wait for a body, which no answer to a HEAD has: add --max-time 10 if it hangs")
 	}
 	hline := func(h hdr) string {
 		switch {
@@ -225,15 +228,43 @@ func curlCmdFrom(db *sql.DB, dir string, r *row, proxy, config, pipe string) (st
 		if r.scheme == "https" {
 			secure = "TRUE"
 		}
+		// curl picks cookies by the Host header it sends, not by the URL's host.
+		domain := r.host
+		if h, _ := splitHostPort(headerValue(raw, "Host"), 0); h != "" {
+			domain = strings.ToLower(h)
+		}
 		var j strings.Builder
 		j.WriteString("# Netscape HTTP Cookie File\n")
+		seen := map[string]bool{}
+		lost, sum := "", len("Cookie: ")
 		for _, line := range cookies {
 			for _, kv := range strings.Split(line, ";") {
-				k, v, _ := strings.Cut(strings.TrimSpace(kv), "=")
+				kv = strings.TrimSpace(kv)
+				if kv == "" {
+					continue
+				}
+				k, v, ok := strings.Cut(kv, "=")
+				lk := strings.ToLower(k)
+				entry := fmt.Sprintf("%s\tFALSE\t/\t%s\t0\t%s\t%s\n", domain, secure, k, v)
+				sum += len("; ") + len(kv)
+				switch {
+				case seen[k]:
+					lost = k + " occurs more than once"
+				case !ok || k == "" || strings.Contains(kv, "\t"):
+					lost = "one has no name, no = or a tab in it"
+				case r.scheme != "https" && (strings.HasPrefix(lk, "__secure-") || strings.HasPrefix(lk, "__host-")):
+					lost = "curl sends " + k + " over https only"
+				case len(seen) == 150 || len(entry) >= 5000 || sum >= 8190: // curl 8.7.1's limits
+					lost = "there are too many, or they are too long"
+				}
+				seen[k] = true
 				if k != "" {
-					fmt.Fprintf(&j, "%s\tFALSE\t/\t%s\t0\t%s\t%s\n", r.host, secure, k, v)
+					j.WriteString(entry)
 				}
 			}
+		}
+		if lost != "" {
+			notes = append(notes, fmt.Sprintf("the cookie jar can't hold this request's cookies as sent (%s), so the replay sends others: px curl %d without --config sends them as recorded", lost, r.id))
 		}
 		if err := os.WriteFile(jar, []byte(j.String()), 0600); err != nil {
 			return "", nil, err

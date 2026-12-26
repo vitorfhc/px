@@ -191,7 +191,7 @@ func serveUI(port int) error {
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockEx(lf); err != nil {
 		if pid, ok := uiPid(); ok {
 			return usage("px ui is already running (pid %d)", pid)
 		}
@@ -396,7 +396,7 @@ func (u *uiServer) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s := strings.ToLower(strings.TrimSpace(q.Get("q"))); s != "" {
-		w2.conds = append(w2.conds, "instr(lower(host||path||'?'||query||' '||method||' '||label), ?) > 0")
+		w2.conds = append(w2.conds, "instr(lower(host||"+pathQuery+"||' '||method||' '||label), ?) > 0")
 		w2.args = append(w2.args, s)
 	}
 	if ids := q.Get("ids"); ids != "" { // re-read rows that were still pending, with the filters applied
@@ -413,9 +413,12 @@ func (u *uiServer) list(w http.ResponseWriter, r *http.Request) {
 	if q.Has("after_id") {
 		bound, asc = after, true
 	}
-	// Read the newest id first: rows landing during the scan are then picked up by the next poll.
+	// Read the newest id first: rows landing after it are left to the next poll,
+	// which starts from the newest row this one lists.
 	var maxID int64
 	db.QueryRow("SELECT COALESCE(MAX(id),0) FROM requests").Scan(&maxID)
+	w2.conds = append(w2.conds, "id <= ?")
+	w2.args = append(w2.args, maxID)
 	// In-flight requests have no status yet, so a status filter skips them; the page
 	// watches these ids and asks for them again until they finish. They are read
 	// before the scan: a row only goes from pending to final, so each one is then
@@ -559,7 +562,8 @@ func uiReadBody(db *sql.DB, dir string, r *row, side int, cenc string) uiBody {
 		defer rc.Close()
 		src := io.Reader(rc)
 		if !raw {
-			if src, _, err = decode(rc, cenc); err != nil {
+			// As px show does: a body still streaming, or cut short, decodes up to its end.
+			if src, err = openDecoded(rc, cenc, r); err != nil {
 				return nil, err
 			}
 		}
@@ -650,7 +654,9 @@ func (u *uiServer) detail(w http.ResponseWriter, r *http.Request) {
 			}
 			rows.Close()
 		}
-		out["resp"] = map[string]any{"headers": respH, "frames": frames}
+		var total int64 // n counts from 1
+		db.QueryRow("SELECT COALESCE(MAX(n),0) FROM ws_frames WHERE id=?", id).Scan(&total)
+		out["resp"] = map[string]any{"headers": respH, "frames": frames, "frames_total": total}
 	default:
 		out["resp"] = map[string]any{"headers": respH, "body": uiReadBody(db, tg.dir, x, 1, x.cenc)}
 	}

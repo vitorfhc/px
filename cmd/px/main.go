@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -189,19 +190,21 @@ func note(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "px: "+format+"\n", a...)
 }
 
-// parseTime reads a duration back from now (10m, 2h, 7d) or RFC 3339.
+// parseTime reads a duration back from now (10m, 2h, 7d) or RFC 3339. A
+// negative duration, or more days than a Duration holds, would give a time in
+// the future, and px prune --before would then delete everything.
 func parseTime(s string) (time.Time, error) {
 	if strings.HasSuffix(s, "d") {
-		if n, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil && n >= 0 && n <= math.MaxInt64/int(24*time.Hour) {
 			return time.Now().Add(-time.Duration(n) * 24 * time.Hour), nil
 		}
 	}
-	if d, err := time.ParseDuration(s); err == nil {
+	if d, err := time.ParseDuration(s); err == nil && d >= 0 {
 		return time.Now().Add(-d), nil
 	}
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return t, usage("bad time %q: use a duration such as 10m, 2h or 7d, or RFC 3339", s)
+		return t, usage("bad time %q: use a duration back from now such as 10m, 2h or 7d, or RFC 3339", s)
 	}
 	return t, nil
 }

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -84,6 +85,8 @@ func (p *proxy) relay(w http.ResponseWriter, r *http.Request, tg *target, resp *
 		up.Close()
 		<-done
 	}
+	out.drop()
+	in.drop()
 	end("")
 }
 
@@ -334,17 +337,27 @@ func (d *wsDir) end() {
 		if d.infl.inflate(m.reader(), out) == nil {
 			m.free()
 			m = out
-		} else {
+		} else { // recorded compressed, as it came
 			out.free()
 		}
 	}
 	d.rec.save(d.dir, d.msgOp, m)
 }
 
+// drop frees the payloads of a message and frame the socket's end cut short.
+func (d *wsDir) drop() {
+	for _, s := range []*spill{d.msg, d.cur} {
+		if s != nil {
+			s.free()
+		}
+	}
+}
+
 // inflater decodes permessage-deflate in order, keeping the last 32 KB as
 // the dictionary: with context takeover each message refers to earlier ones.
 type inflater struct {
 	noTakeover bool
+	lost       bool // the window is: later messages can't be decoded
 	window     []byte
 	fr         io.ReadCloser
 	buf        []byte
@@ -352,7 +365,18 @@ type inflater struct {
 
 var deflateTail = []byte{0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff}
 
+// maxWindow is how much of one message px decodes to keep the window for the
+// next ones. Only the first maxDecoded bytes of it are written anywhere.
+const maxWindow = 1 << 30
+
+var errInflated = errors.New("inflates to more than px decodes")
+
+// inflate decodes one message to out. It fails on one that inflates to more
+// than maxDecoded: 1 MB on the wire can hold 1 GB, and a full disk stops px.
 func (f *inflater) inflate(in io.Reader, out io.Writer) error {
+	if f.lost {
+		return errInflated
+	}
 	if f.noTakeover {
 		f.window = f.window[:0]
 	}
@@ -362,8 +386,15 @@ func (f *inflater) inflate(in io.Reader, out io.Writer) error {
 	} else {
 		f.fr.(flate.Resetter).Reset(r, f.window) // copies the dictionary
 	}
-	_, err := io.CopyBuffer(io.MultiWriter(out, f), f.fr, f.buf)
-	return err
+	n, err := io.CopyBuffer(io.MultiWriter(out, f), io.LimitReader(f.fr, maxDecoded+1), f.buf)
+	if err != nil || n <= maxDecoded {
+		return err
+	}
+	if !f.noTakeover {
+		n, err = io.CopyBuffer(f, io.LimitReader(f.fr, maxWindow), f.buf)
+		f.lost = err != nil || n == maxWindow
+	}
+	return errInflated
 }
 
 // Write keeps the last 32 KB of the output.

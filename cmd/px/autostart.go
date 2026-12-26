@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const autostartHelp = `px autostart on|off|status
@@ -127,6 +128,9 @@ var sh = func(name string, a ...string) error {
 	return nil
 }
 
+// bootWait is how long px autostart on retries loading a service it stopped.
+var bootWait = 25 * time.Second
+
 func autostart(cmd, exe string, darwin bool) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	if _, err := os.UserHomeDir(); err != nil {
@@ -167,7 +171,13 @@ func autostart(cmd, exe string, darwin bool) error {
 				case changed:
 					note("service %s changed: reloading it restarts it, and requests in flight end as aborted", s.name)
 					sh("launchctl", "bootout", label)
-					err = sh("launchctl", "bootstrap", domain, path)
+					// bootstrap fails until the old process is gone, which bootout
+					// may not wait for: launchd kills it 20 s after its SIGTERM.
+					for deadline := time.Now().Add(bootWait); ; time.Sleep(bootWait / 50) {
+						if err = sh("launchctl", "bootstrap", domain, path); err == nil || time.Now().After(deadline) {
+							break
+						}
+					}
 				}
 			} else {
 				sh("systemctl", "--user", "daemon-reload")
