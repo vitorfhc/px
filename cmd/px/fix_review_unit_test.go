@@ -236,7 +236,6 @@ func TestUpstreamIdleTimeout(t *testing.T) {
 		n := len(open)
 		mu.Unlock()
 		if n == 0 {
-			waitRows(t, 10)
 			return
 		}
 		if time.Now().After(deadline) {

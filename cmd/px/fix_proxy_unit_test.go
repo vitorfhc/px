@@ -43,9 +43,18 @@ func inProxy(t *testing.T) (string, *x509.CertPool) {
 	}
 	rg := newRegistry(true)
 	p := newProxy(ln.Addr().(*net.TCPAddr).Port, ca, rg)
+	// A handler may still be storing a body once the client has its response,
+	// and stop doesn't wait: the test's folder has to outlive every handler.
+	var busy sync.RWMutex
+	p.srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		busy.RLock()
+		defer busy.RUnlock()
+		p.ServeHTTP(w, r)
+	})
 	p.serve(ln)
 	t.Cleanup(func() {
 		p.stop()
+		busy.Lock()
 		rg.closeAll()
 	})
 	b, err := os.ReadFile(filepath.Join(caDir(), "ca.crt"))
