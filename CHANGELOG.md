@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/vitorfhc/px/compare/v0.3.1...v0.3.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* stop reading the whole store every 30 s and holding up commits ([a4c6d5b](https://github.com/vitorfhc/px/commit/a4c6d5bc4a92b729ff2327822e5d87e7897ec0ae))
+
 ## [0.3.1](https://github.com/vitorfhc/px/compare/v0.3.0...v0.3.1) (2026-12-26)
 
 
