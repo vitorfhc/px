@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,6 +196,21 @@ func TestAutostartOnLinux(t *testing.T) {
 	}
 }
 
+// holdLock makes this process the running px of a new home.
+func holdLock(t *testing.T) {
+	t.Helper()
+	t.Setenv("PX_HOME", t.TempDir())
+	lf, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lf.Close() })
+	if err := lockEx(lf); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(lf, os.Getpid())
+}
+
 // px start waits for a px that is still opening its targets: on a store that
 // took over 15 s it reported a failure while px went on starting. A px that
 // listens but never answers still fails.
@@ -209,16 +225,7 @@ func TestStartWaitsForSlowOpen(t *testing.T) {
 		{"never answers", "busy", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("PX_HOME", t.TempDir())
-			lf, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0600)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer lf.Close()
-			if err := lockEx(lf); err != nil {
-				t.Fatal(err)
-			}
-			fmt.Fprintln(lf, os.Getpid())
+			holdLock(t)
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -240,5 +247,29 @@ func TestStartWaitsForSlowOpen(t *testing.T) {
 				t.Errorf("gave up after %v, before px listened", d)
 			}
 		})
+	}
+}
+
+// px saves its control port just before it answers. px start read px.json
+// before asking, so it could say px doesn't serve the extension when it does.
+func TestStartReadsControlPortLast(t *testing.T) {
+	holdLock(t)
+	t.Setenv("PX_EXT_PORT", "1")
+	port := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := (daemonCfg{Port: port, ExtPort: 1}).save(); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprintf(w, `{"px":"test","pid":%d}`, os.Getpid())
+	}))
+	defer srv.Close()
+	port = srv.Listener.Addr().(*net.TCPAddr).Port
+	if err := (daemonCfg{Port: port}).save(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	out, errs := fixCapture(func() { err = waitUp(nil, "px.log") })
+	if err != nil || !strings.Contains(out, "px on 127.0.0.1:") || strings.Contains(errs, "extension") {
+		t.Errorf("waitUp: %v\n%s%s", err, out, errs)
 	}
 }

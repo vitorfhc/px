@@ -445,7 +445,8 @@ func waitUp(exited chan struct{}, logPath string) error {
 		if ok {
 			cfg := loadDaemon()
 			if answers(cfg.Port, pid) {
-				printStarted(cfg, pid)
+				// px may have saved its control port since: read it again.
+				printStarted(loadDaemon(), pid)
 				return nil
 			}
 			// serve listens once every target is open, over 15 s on a big store,
