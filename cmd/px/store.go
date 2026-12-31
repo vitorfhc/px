@@ -189,16 +189,13 @@ func newWriter(db *sql.DB) (*writer, error) {
 }
 
 // analyze refreshes the host index's statistics when the store has grown more
-// than tenfold since they were taken. A host regex needs them to read SELECT
-// DISTINCT host from the index in a millisecond; no other plan needs any, and a
-// bare ANALYZE would also count headers, most of the file.
+// than tenfold since they were taken: SQLite plans a host filter by them, and
+// ones from a tiny store make it slow. No other plan needs any, and a bare
+// ANALYZE would also count headers, most of the file.
 //
 // It reads the whole index while commits wait: analysis_limit bounds only the
 // sampling, not the row count SQLite takes first. So statistics from 100,000
 // rows stay for good.
-// shortcut: SQLite skips from host to host only at 12 rows per host or more. A
-// store with over 8,000 hosts by then reads the index per host regex, 60 ms per
-// 1M rows; raise the limit if that gets slow.
 func (w *writer) analyze() {
 	w.mu.Lock()
 	rows := w.rows

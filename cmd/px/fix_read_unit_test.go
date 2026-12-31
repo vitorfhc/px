@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -482,5 +483,51 @@ func TestFixReadStaticInfo(t *testing.T) {
 	}
 	if utf8.RuneCountInString(out) > budget || strings.Contains(errs, "--max") {
 		t.Errorf("%d chars, stderr %q", utf8.RuneCountInString(out), errs)
+	}
+}
+
+// A host regex seeks from host to host whatever the statistics say. Sampled
+// ones said 10 rows per host where there were 1,200, and SELECT DISTINCT host
+// then read the whole index of a 9.6 GB store.
+func TestHostsSQLSeeks(t *testing.T) {
+	db, w := testStore(t, t.TempDir())
+	defer db.Close()
+	hosts := func(q string) (got []string) {
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, h)
+		}
+		return got
+	}
+	if got := hosts(hostsSQL); len(got) != 0 {
+		t.Errorf("an empty store has hosts %q", got)
+	}
+	for _, h := range []string{"b.test", "", "a.test", "b.test", "B.test", "::1", "a.test"} {
+		w.begin(&row{host: h}, "")
+	}
+	w.close()
+	if got, want := hosts(hostsSQL), hosts("SELECT DISTINCT host FROM requests ORDER BY host"); !slices.Equal(got, want) || len(got) != 5 {
+		t.Errorf("hosts %q, want %q", got, want)
+	}
+	rows, err := db.Query("EXPLAIN QUERY PLAN " + hostsSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, parent, unused int
+		var step string
+		rows.Scan(&id, &parent, &unused, &step)
+		if strings.HasPrefix(step, "SCAN requests") {
+			t.Errorf("the host list reads every row: %s", step)
+		}
 	}
 }

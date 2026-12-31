@@ -210,8 +210,15 @@ func (f *filters) build() (*where, error) {
 	return w, nil
 }
 
-// resolveHosts runs a host regex over SELECT DISTINCT host, then lets the
-// host index do the rest.
+// hostsSQL lists the distinct hosts, seeking from each to the next in the host
+// index. For SELECT DISTINCT host SQLite does so only when its statistics say
+// 12 rows per host or more, and else reads the whole index.
+const hostsSQL = `WITH RECURSIVE h(host) AS (SELECT MIN(host) FROM requests
+	UNION ALL SELECT (SELECT MIN(host) FROM requests WHERE host > h.host) FROM h WHERE host IS NOT NULL)
+	SELECT host FROM h WHERE host IS NOT NULL`
+
+// resolveHosts runs a host regex over the distinct hosts, then lets the host
+// index do the rest.
 func (w *where) resolveHosts(db *sql.DB) error {
 	for _, h := range []struct {
 		re  *regexp.Regexp
@@ -220,7 +227,7 @@ func (w *where) resolveHosts(db *sql.DB) error {
 		if h.re == nil {
 			continue
 		}
-		rows, err := db.Query("SELECT DISTINCT host FROM requests")
+		rows, err := db.Query(hostsSQL)
 		if err != nil {
 			return err
 		}
