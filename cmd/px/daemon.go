@@ -422,12 +422,16 @@ func setupStart(fs *flag.FlagSet) func([]string) error {
 	}
 }
 
+// startWait is how long px start gives a px that listens to answer; tests shorten it.
+var startWait = 15 * time.Second
+
 // waitUp waits until the px holding the lock answers on the port px.json
 // names, then prints it. exited is the serve this start spawned, or nil if
 // px was already running.
 func waitUp(exited chan struct{}, logPath string) error {
 	running := exited == nil
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	noteAt := time.Now().Add(startWait)
+	for deadline := noteAt; time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		select {
 		case <-exited:
 			// Another px start's serve may hold the lock: wait for that one.
@@ -439,15 +443,27 @@ func waitUp(exited chan struct{}, logPath string) error {
 		}
 		pid, ok := daemonPid()
 		if ok {
-			if cfg := loadDaemon(); answers(cfg.Port, pid) {
+			cfg := loadDaemon()
+			if answers(cfg.Port, pid) {
 				printStarted(cfg, pid)
 				return nil
+			}
+			// serve listens once every target is open, over 15 s on a big store,
+			// and exits if it can't. The limit starts then.
+			if c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))); err == nil {
+				c.Close()
+			} else {
+				deadline = time.Now().Add(startWait)
+				if !noteAt.IsZero() && time.Now().After(noteAt) {
+					note("still opening its targets (pid %d), waiting: see %s", pid, logPath)
+					noteAt = time.Time{}
+				}
 			}
 		} else if running {
 			return usage("px stopped meanwhile: see %s, then px start", logPath)
 		}
 	}
-	return usage("px didn't listen within 15s: see %s", logPath)
+	return usage("px didn't answer within %v: see %s", startWait, logPath)
 }
 
 // answers reports whether the px daemon with this pid answers GET / on port.

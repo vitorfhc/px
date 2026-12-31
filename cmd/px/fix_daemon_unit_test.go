@@ -2,6 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,5 +192,53 @@ func TestAutostartOnLinux(t *testing.T) {
 	t.Setenv("HOME", "")
 	if err := autostart("on", "/usr/local/bin/px", false); err == nil || !strings.Contains(err.Error(), "set HOME") {
 		t.Errorf("on with no HOME: %v", err)
+	}
+}
+
+// px start waits for a px that is still opening its targets: on a store that
+// took over 15 s it reported a failure while px went on starting. A px that
+// listens but never answers still fails.
+func TestStartWaitsForSlowOpen(t *testing.T) {
+	defer func(d time.Duration) { startWait = d }(startWait)
+	startWait = 200 * time.Millisecond
+	for _, c := range []struct {
+		name, reply string
+		ok          bool
+	}{
+		{"opens slowly", fmt.Sprintf(`{"px":"test","pid":%d}`, os.Getpid()), true},
+		{"never answers", "busy", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("PX_HOME", t.TempDir())
+			lf, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lf.Close()
+			if err := lockEx(lf); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintln(lf, os.Getpid())
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := ln.Addr().(*net.TCPAddr)
+			ln.Close() // refused until px has opened its targets
+			if err := (daemonCfg{Port: addr.Port}).save(); err != nil {
+				t.Fatal(err)
+			}
+			srv := &http.Server{Addr: addr.String(), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, c.reply) })}
+			defer srv.Close()
+			time.AfterFunc(4*startWait, func() { srv.ListenAndServe() })
+			start := time.Now()
+			err = waitUp(nil, "px.log")
+			if (err == nil) != c.ok {
+				t.Errorf("waitUp: %v", err)
+			}
+			if d := time.Since(start); d < 4*startWait {
+				t.Errorf("gave up after %v, before px listened", d)
+			}
+		})
 	}
 }
