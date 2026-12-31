@@ -182,7 +182,8 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 - **`headers`** holds the request and response headers.
 - **`ws_frames`** holds frames: small payloads inline, large ones in the body store.
 - **`static_files`** (path, URL, current request id, body hash) and **`static_versions`** (path, request id, body hash, commit, time) hold the mirror's data.
-- Indexes: whatever the budgets need. A host regex runs over `SELECT DISTINCT host` first (1 ms after `ANALYZE`), then uses the index.
+- Indexes: whatever the budgets need. A host regex runs over `SELECT DISTINCT host` first (1 ms with statistics for the host index), then uses the index.
+- **Statistics:** on opening a store and every 30 s, the writer runs `ANALYZE requests_host` if the store has rows and no statistics, or has grown more than tenfold since they were taken. Commits wait while it reads the index (128 MB on a store of 1M requests), so statistics from 100,000 rows or more stay for good. No other index needs any, and a bare `ANALYZE` also counts `headers`: 4.6 GB on the same store.
 - **Regex:** register a SQLite function per query, with the compiled pattern captured.
 
 **Bodies**

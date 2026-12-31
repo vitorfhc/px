@@ -296,3 +296,80 @@ func TestBrokenTargetRetry(t *testing.T) {
 		t.Errorf("no target: %v %v", err, rg.open["nope"])
 	}
 }
+
+// hostStat returns the host index's statistics, "" without any, and fails if
+// px analyzed another index or table: headers is most of a big store.
+func hostStat(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var stat string
+	var others int
+	db.QueryRow("SELECT stat FROM sqlite_stat1 WHERE idx='requests_host'").Scan(&stat)
+	db.QueryRow("SELECT COUNT(*) FROM sqlite_stat1 WHERE idx IS NOT 'requests_host'").Scan(&others)
+	if others != 0 {
+		t.Errorf("px analyzed %d other indexes or tables", others)
+	}
+	return stat
+}
+
+// Opening a store keeps its statistics unless it has grown more than tenfold
+// since: ANALYZE on every open and every 30 s read a 9.6 GB store whole and
+// held up commits meanwhile.
+func TestOpenKeepsStatistics(t *testing.T) {
+	dir := t.TempDir()
+	db, w := testStore(t, dir)
+	defer db.Close()
+	for i := range 50 {
+		w.begin(&row{host: fmt.Sprintf("h%d", i%2)}, "Host: h\n")
+	}
+	w.close()
+	for _, c := range []struct{ have, want string }{
+		{"", "50 25"},
+		{"4 1", "50 25"},
+		{"5 1", "5 1"},
+		{"2000000 9", "2000000 9"}, // px prune left a fraction of the rows
+	} {
+		db.Exec("DELETE FROM sqlite_stat1")
+		if c.have != "" {
+			if _, err := db.Exec("INSERT INTO sqlite_stat1 VALUES('requests','requests_host',?)", c.have); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w, err := newWriter(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.close()
+		if got := hostStat(t, db); got != c.want {
+			t.Errorf("statistics %q became %q on open, want %q", c.have, got, c.want)
+		}
+	}
+}
+
+// A store that starts empty gets statistics as it grows, up to a size where
+// taking them again would hold up commits for nothing.
+func TestAnalyzeFollowsGrowth(t *testing.T) {
+	db, w := testStore(t, t.TempDir())
+	defer db.Close()
+	defer w.close()
+	// tick adds n rows and does what the loop does every 30 s, on its goroutine.
+	tick := func(n int, before func()) string {
+		for range n {
+			w.begin(&row{host: "h"}, "")
+		}
+		done := make(chan struct{})
+		w.add(func(*sql.Tx) error { return nil }, func() { before(); w.analyze(); close(done) })
+		<-done
+		return hostStat(t, db)
+	}
+	for _, c := range []struct {
+		add  int
+		want string
+	}{{0, ""}, {5, "5 5"}, {45, "5 5"}, {1, "51 51"}} {
+		if got := tick(c.add, func() {}); got != c.want {
+			t.Errorf("%d rows more: statistics %q, want %q", c.add, got, c.want)
+		}
+	}
+	if got := tick(1, func() { w.rows, w.analyzed = 5_000_000, 100_000 }); got != "51 51" {
+		t.Errorf("a big store was analyzed again: %q", got)
+	}
+}

@@ -166,29 +166,50 @@ type writer struct {
 	afters []func()
 	nextID int64
 	seq    int64
+	rows   int64 // in requests
 	closed bool
 	flushc chan chan struct{}
+
+	analyzed int64 // rows when the statistics were taken
 }
 
 func newWriter(db *sql.DB) (*writer, error) {
 	w := &writer{db: db, flushc: make(chan chan struct{})}
 	// px prune keeps the highest id and seq in meta, so neither is handed out twice.
 	if err := db.QueryRow(`SELECT max(COALESCE(MAX(id),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_id')),
-		max(COALESCE(MAX(seq),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')) FROM requests`).Scan(&w.nextID, &w.seq); err != nil {
+		max(COALESCE(MAX(seq),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')), COUNT(*) FROM requests`).Scan(&w.nextID, &w.seq, &w.rows); err != nil {
 		return nil, err
 	}
 	w.nextID++
-	analyze(db)
+	// A stat starts with the row count. A new store has no such table: 0.
+	db.QueryRow("SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE idx='requests_host'").Scan(&w.analyzed)
+	w.analyze()
 	go w.loop()
 	return w, nil
 }
 
-// analyze refreshes the planner's statistics, sampling about 1,000 rows per
-// index so it stays cheap on a big store. A host regex needs them to read
-// SELECT DISTINCT host from the index in a millisecond.
-func analyze(db *sql.DB) {
-	db.Exec("PRAGMA analysis_limit=1000")
-	db.Exec("ANALYZE")
+// analyze refreshes the host index's statistics when the store has grown more
+// than tenfold since they were taken. A host regex needs them to read SELECT
+// DISTINCT host from the index in a millisecond; no other plan needs any, and a
+// bare ANALYZE would also count headers, most of the file.
+//
+// It reads the whole index while commits wait: analysis_limit bounds only the
+// sampling, not the row count SQLite takes first. So statistics from 100,000
+// rows stay for good.
+// shortcut: SQLite skips from host to host only at 12 rows per host or more. A
+// store with over 8,000 hosts by then reads the index per host regex, 60 ms per
+// 1M rows; raise the limit if that gets slow.
+func (w *writer) analyze() {
+	w.mu.Lock()
+	rows := w.rows
+	w.mu.Unlock()
+	if rows <= 10*w.analyzed || w.analyzed >= 100_000 {
+		return
+	}
+	w.db.Exec("PRAGMA analysis_limit=1000")
+	if _, err := w.db.Exec("ANALYZE requests_host"); err == nil {
+		w.analyzed = rows
+	}
 }
 
 // add queues one write; after runs once it is committed.
@@ -214,6 +235,7 @@ func (w *writer) begin(r *row, reqHeaders string) int64 {
 	if w.closed { // px is stopping: the row isn't stored
 		return r.id
 	}
+	w.rows++
 	c := *r
 	w.ops = append(w.ops, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO requests(id,start_ms,label,proto,scheme,host,port,method,path,query) VALUES(?,?,?,?,?,?,?,?,?,?)`,
@@ -280,7 +302,7 @@ func (w *writer) loop() {
 			w.db.Exec("PRAGMA busy_timeout=0")
 			w.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 			w.db.Exec("PRAGMA busy_timeout=5000")
-			analyze(w.db)
+			w.analyze()
 		case c := <-w.flushc:
 			w.commit()
 			close(c)

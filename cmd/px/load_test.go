@@ -260,7 +260,8 @@ func loadBig(t *testing.T) {
 	}
 }
 
-// loadStore: 1M requests with 3 KB of headers each over ~300 hosts.
+// loadStore: 1M requests with 3 KB of headers each over ~300 hosts, in a store
+// that starts empty and grows while px's writer runs.
 func loadStore(t *testing.T) {
 	const rows, hosts = 1000000, 300
 	home := newHome(t)
@@ -276,29 +277,27 @@ func loadStore(t *testing.T) {
 	span := int64(312 * time.Hour / time.Millisecond)
 	pad := strings.Repeat("x", 1400)
 	methods := []string{"GET", "GET", "GET", "POST", "PUT", "OPTIONS"}
-	var tx *sql.Tx
-	var insR, insH *sql.Stmt
+	w, err := newWriter(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 1; i <= rows; i++ {
-		if (i-1)%20000 == 0 {
-			if tx != nil {
-				if err := tx.Commit(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			tx, _ = db.Begin()
-			insR, _ = tx.Prepare(`INSERT INTO requests(id,seq,start_ms,end_ms,label,proto,scheme,host,port,method,path,query,status,resp_hash,resp_len,ctype,kind,state,ttfb_ms,dur_ms) VALUES(?,?,?,?,?,'h2','https',?,443,?,?,?,?,?,?,?,'http','done',20,80)`)
-			insH, _ = tx.Prepare(`INSERT INTO headers(k,raw) VALUES(?,?)`)
-		}
 		h := fmt.Sprintf("app%03d.target%d.com", i%hosts, i%7)
 		st := now - span + span*int64(i)/rows
-		path := fmt.Sprintf("/api/v%d/items/%d/detail", i%3, i%5000)
-		insR.Exec(i, i, st, st+80, []string{"chrome", "agentA", "curl"}[i%3], h, methods[i%len(methods)], path, fmt.Sprintf("page=%d&sort=asc", i%50),
-			[]int{200, 200, 200, 304, 404, 500}[i%6], fmt.Sprintf("%064x", i%29000), 28000, "application/json", "")
-		insH.Exec(int64(i)*2, fmt.Sprintf("Host: %s\nAccept: application/json\nCookie: session=%d; %s\nUser-Agent: Mozilla/5.0 (Macintosh) Chrome/141.0\n", h, i, pad))
-		insH.Exec(int64(i)*2+1, fmt.Sprintf("Content-Type: application/json\nSet-Cookie: t=%d; %s\nServer: nginx\n", i, pad))
+		id := w.begin(&row{start: st, label: []string{"chrome", "agentA", "curl"}[i%3], proto: "h2", scheme: "https", host: h, port: 443,
+			method: methods[i%len(methods)], path: fmt.Sprintf("/api/v%d/items/%d/detail", i%3, i%5000), query: fmt.Sprintf("page=%d&sort=asc", i%50)},
+			fmt.Sprintf("Host: %s\nAccept: application/json\nCookie: session=%d; %s\nUser-Agent: Mozilla/5.0 (Macintosh) Chrome/141.0\n", h, i, pad))
+		w.respond(id, []int{200, 200, 200, 304, 404, 500}[i%6], fmt.Sprintf("Content-Type: application/json\nSet-Cookie: t=%d; %s\nServer: nginx\n", i, pad),
+			20, "application/json", "", "http")
+		w.finish(row{id: id, end: st + 80, dur: 80, state: "done", respHash: fmt.Sprintf("%064x", i%29000), respLen: 28000}, "", nil)
+		if i%20000 == 0 { // keep at most 20,000 rows in memory
+			done := make(chan struct{})
+			w.add(func(*sql.Tx) error { return nil }, func() { close(done) })
+			<-done
+		}
 	}
-	tx.Commit()
-	analyze(db)
+	w.close()
+	t.Logf("host statistics after growing: %q", hostStat(t, db))
 	db.Close()
 	gen := time.Since(start)
 	var dbSize int64
