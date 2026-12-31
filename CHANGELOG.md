@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/vitorfhc/px/compare/v0.3.2...v0.3.3) (2026-12-31)
+
+
+### Bug Fixes
+
+* make px start wait while px opens a big store ([1fddb1b](https://github.com/vitorfhc/px/commit/1fddb1b4e24e5ec9ef3eba9f49ff229b40d880bc))
+
 ## [0.3.2](https://github.com/vitorfhc/px/compare/v0.3.1...v0.3.2) (2026-12-31)
 
 
