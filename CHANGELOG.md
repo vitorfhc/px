@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.4](https://github.com/vitorfhc/px/compare/v0.3.3...v0.3.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* don't warn that px doesn't serve the extension when it does ([87b1c28](https://github.com/vitorfhc/px/commit/87b1c28458395fcce34e033d4e14cc36692dc9d3))
+* keep a host regex fast whatever the store's statistics say ([35eb750](https://github.com/vitorfhc/px/commit/35eb75028b698bb56c1209ab7624a5b437e138ad))
+
 ## [0.3.3](https://github.com/vitorfhc/px/compare/v0.3.2...v0.3.3) (2026-12-31)
 
 
