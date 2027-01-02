@@ -189,7 +189,7 @@ Target names match `[A-Za-z0-9._-]{1,64}`, and aren't `.` or `..`. Names that di
 
 **Bodies**
 - While streaming, write the raw bytes to `.part` and compute the SHA-256.
-- At the end, if the hash is new, compress with a pool of reused zstd encoders (`WithEncoderConcurrency(1)`) into a temp file, fsync it, and rename it to `bodies/<2 hex>/<sha256>.zst`. If the hash already exists, don't write it again. Keeping 100 encoders open while streaming used 168 MB; zstd over bytes already compressed ran at 3.4 GB/s.
+- At the end, if the hash is new, compress with a pool of reused zstd encoders (`WithEncoderConcurrency(1)`) into a temp file, flush it, and rename it to `bodies/<2 hex>/<sha256>.zst`. The flush only has to put the bytes on disk before the rename, so on macOS it is `F_BARRIERFSYNC`: the response ends after it, and `F_FULLFSYNC` (Go's `Sync`) took 5 ms a body and 56 ms with 16 at once. If the hash already exists, don't write it again. Keeping 100 encoders open while streaming used 168 MB; zstd over bytes already compressed ran at 3.4 GB/s.
 - Order of operations: store the body, commit the row, then delete the `.part`. A reader that gets ENOENT on a `.part` re-reads the row once.
 
 **Startup recovery.** Before listening, `serve` opens every target and, for each:

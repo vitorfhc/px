@@ -11,9 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -399,7 +401,7 @@ func storeBody(dir, src, hash string) error {
 	}
 	encoders.Put(enc)
 	if err == nil {
-		err = tmp.Sync()
+		err = flushBody(tmp)
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
@@ -408,6 +410,21 @@ func storeBody(dir, src, hash string) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), dst)
+}
+
+// flushBody makes f's bytes reach the disk before anything written after them,
+// so a power cut can't leave a body under its name with bytes missing: no later
+// request would write it again. The response ends only after this. On macOS Sync
+// empties the drive's whole cache, 5 ms and 200 bodies a second at best; a
+// barrier keeps the order for a tenth of that.
+func flushBody(f *os.File) error {
+	if runtime.GOOS == "darwin" {
+		const barrierFsync = 85 // F_BARRIERFSYNC, which package syscall lacks
+		if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), barrierFsync, 0); e == 0 {
+			return nil
+		} // not every file system has it
+	}
+	return f.Sync()
 }
 
 type readCloser struct {
