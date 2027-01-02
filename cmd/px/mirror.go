@@ -24,7 +24,9 @@ import (
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing/format/index"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/storage"
 	"golang.org/x/net/html"
 )
 
@@ -137,8 +139,10 @@ func (m *mirror) open(name string, db *sql.DB) error {
 		if err := m.root.WriteFile("README.md", []byte(readme), 0644); err != nil {
 			return err
 		}
-		if _, err := m.commit(map[string]change{"README.md": {path: "README.md"}}); err != nil {
-			return err
+		c := change{path: "README.md"}
+		if _, err := m.commit(map[string]change{c.path: c}); err != nil {
+			log.Printf("mirror commit: %v", err)
+			m.pending[c.path] = c // the committer tries again: the target opens all the same
 		}
 	}
 	rows, err := db.Query(`SELECT path, hash, req_id, EXISTS(SELECT 1 FROM static_versions v
@@ -530,10 +534,27 @@ func (m *mirror) committer() {
 	}
 }
 
+// heldIndex keeps the git index in memory while a commit adds its files.
+// go-git reads and rewrites the whole index for each: 45 ms a file in a
+// mirror of 25,000.
+type heldIndex struct {
+	storage.Storer
+	idx *index.Index
+}
+
+func (s *heldIndex) Index() (*index.Index, error)    { return s.idx, nil }
+func (s *heldIndex) SetIndex(idx *index.Index) error { s.idx = idx; return nil }
+
 // commit adds each path with SkipStatus (without it go-git re-hashes the
 // whole worktree per Add) and records the versions.
 func (m *mirror) commit(files map[string]change) (string, error) {
-	wt, err := m.repo.Worktree()
+	idx, err := m.repo.Storer.Index()
+	if err != nil {
+		return "", err
+	}
+	repo := *m.repo
+	repo.Storer = &heldIndex{m.repo.Storer, idx}
+	wt, err := repo.Worktree()
 	if err != nil {
 		return "", err
 	}
@@ -547,6 +568,10 @@ func (m *mirror) commit(files map[string]change) (string, error) {
 		// A path go-git refuses is left out, so it can't keep the others out.
 		if err := wt.AddWithOptions(&git.AddOptions{Path: p, SkipStatus: true}); err != nil {
 			log.Printf("mirror commit: left out %q: %v", p, err)
+			// A file that went missing midway has an entry without a hash, which ends Commit in a panic.
+			if e, err := idx.Entry(p); err == nil && e.Hash.IsZero() {
+				idx.Remove(p)
+			}
 			m.w.count("mirror_skipped")
 			continue
 		}
@@ -555,6 +580,9 @@ func (m *mirror) commit(files map[string]change) (string, error) {
 	paths = added
 	if len(paths) == 0 {
 		return "", nil
+	}
+	if err := m.repo.Storer.SetIndex(idx); err != nil {
+		return "", err
 	}
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "px: %d files\n\n", len(paths))

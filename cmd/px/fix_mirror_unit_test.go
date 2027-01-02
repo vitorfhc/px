@@ -255,6 +255,9 @@ func TestFixMirrorCommitLeavesOut(t *testing.T) {
 		t.Errorf("message:\n%s", c.Message)
 	}
 	idx, _ := repo.Storer.Index()
+	if len(idx.Entries) != len(paths) { // README.md too, and not the one left out
+		t.Errorf("%d files in the index on disk, want %d", len(idx.Entries), len(paths))
+	}
 	for _, e := range idx.Entries {
 		if strings.Contains(e.Name, "\t") {
 			t.Errorf("%q staged", e.Name)
@@ -364,4 +367,31 @@ func TestFixMirrorFormatHTML(t *testing.T) {
 	} {
 		format(in)
 	}
+}
+
+// A git index cut short, as a crash leaves one, kept a mirror whose README had
+// to change from starting, and its target from opening.
+func TestFixMirrorDamagedIndex(t *testing.T) {
+	db, w := testStore(t, t.TempDir())
+	defer db.Close()
+	defer w.close()
+	dir := t.TempDir()
+	tg := &target{name: "t", dir: t.TempDir()}
+	tg.cfg.Mirror = dir
+	m, err := startMirror(tg, w, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.stop()
+	if err := os.Truncate(filepath.Join(dir, ".git", "index"), 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# px mirror of t\n\nfrom an older px\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err = startMirror(tg, w, db)
+	if err != nil || m == nil {
+		t.Fatalf("the mirror didn't start: %v", err)
+	}
+	m.stop()
 }

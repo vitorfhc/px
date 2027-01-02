@@ -343,9 +343,9 @@ static/
 - The mirror folder is a go-git repo with one committer goroutine. px makes it and marks it as its own in `.git/config` (`[px] mirror = true`); a mirror from before the mark is known by px's README.
 - A `--mirror DIR` that is a git repo px didn't make is left alone, and the target runs without a mirror, with the fix in px.log: a commit there would take whatever its owner staged.
 - Except on Windows, px sets `core.protectNTFS = false` in the mirror, so go-git takes names only Windows reserves, such as `aux.js` or a host `con.example.com`.
-- When no mirror file has changed for 5 s, or at most 60 s after the first change, commit every changed file in one commit, with `AddWithOptions{SkipStatus: true}` per path. Without SkipStatus, go-git re-hashes the whole worktree on each Add. A path go-git refuses is logged, counted and left out, so it can't keep the others out.
+- When no mirror file has changed for 5 s, or at most 60 s after the first change, commit every changed file in one commit, with `AddWithOptions{SkipStatus: true}` per path. Without SkipStatus, go-git re-hashes the whole worktree on each Add. The git index stays in memory meanwhile and is written once: go-git reads and rewrites it on each Add, 45 ms a file in a mirror of 25,000. A path go-git refuses is logged, counted and left out, so it can't keep the others out.
 - The commit message lists each path with its px request id.
-- A failed commit is tried again with the next change, or after 60 s. When px ends before a commit, killed for one, the next start commits every file whose current request has no row in `static_versions`.
+- A failed commit is tried again with the next change, or after 60 s, and never keeps the target from opening. When px ends before a commit, killed for one, the next start commits every file whose current request has no row in `static_versions`.
 - Every file is versioned, pages and inline scripts included. Record each version in `static_versions` with its commit hash.
 
 **`px static info FILE|URL`** prints:
