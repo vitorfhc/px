@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.1](https://github.com/vitorfhc/px/compare/v0.4.0...v0.4.1) (2027-01-02)
+
+
+### Performance Improvements
+
+* end a response without waiting for the drive's cache ([6a14771](https://github.com/vitorfhc/px/commit/6a14771772e6db8920fd0ca5a587342c8b40e3ac))
+* open a big store without reading every row ([701e923](https://github.com/vitorfhc/px/commit/701e923dc4897ae5d3adfd3a9c6bb517e66a2567))
+* read and write the mirror's git index once per commit ([168ae9a](https://github.com/vitorfhc/px/commit/168ae9a1e6b4dd5b6ed550bfc5d35ae5b58e1858))
+* stop px ls from reading the whole store for a few rows ([1d90e56](https://github.com/vitorfhc/px/commit/1d90e563c421898d8c474ac763906b2ac2e2381b))
+
 ## [0.4.0](https://github.com/vitorfhc/px/compare/v0.3.4...v0.4.0) (2027-01-02)
 
 
