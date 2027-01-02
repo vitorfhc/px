@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/vitorfhc/px/compare/v0.3.4...v0.4.0) (2027-01-02)
+
+
+### Features
+
+* make px ps answer at once on a store of any size ([23d111e](https://github.com/vitorfhc/px/commit/23d111eb6c812d230243aff0057312c544a88616))
+
 ## [0.3.4](https://github.com/vitorfhc/px/compare/v0.3.3...v0.3.4) (2026-12-31)
 
 
