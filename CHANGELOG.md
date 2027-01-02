@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.2](https://github.com/vitorfhc/px/compare/v0.4.1...v0.4.2) (2027-01-02)
+
+
+### Performance Improvements
+
+* find what loads a mirrored file in one pass over its host ([89f94b3](https://github.com/vitorfhc/px/commit/89f94b3e701e274c59082fb2fb80fbd54627c655))
+* list hosts and search bodies in seconds, and end dropped px ui searches ([65dc229](https://github.com/vitorfhc/px/commit/65dc22985a1c263c3dbd3f875aa7fa30790e930f))
+* pack the mirror's git objects in the background ([c833341](https://github.com/vitorfhc/px/commit/c833341959775455dc1b53f38b92124b4c1b896f))
+
 ## [0.4.1](https://github.com/vitorfhc/px/compare/v0.4.0...v0.4.1) (2027-01-02)
 
 
