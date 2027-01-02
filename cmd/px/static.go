@@ -1,13 +1,17 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"database/sql"
 	"flag"
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -226,8 +230,11 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 	rows.Close()
 	list("versions (newest first; git show COMMIT:"+path+")", versions, limit)
 
-	// The requests that fetched the file: the same scheme, host, port and
-	// path; the query doesn't matter.
+	// Two kinds of request, read in one pass over the host's rows: those that
+	// fetched the file, with the same scheme, host, port and path (the query
+	// doesn't matter), and those for JS or HTML that may have its URL as Referer.
+	// A cross-origin Referer names only an origin, never a page, so only
+	// same-origin requests count there.
 	pu, err := url.Parse(u)
 	if err != nil {
 		return err
@@ -236,37 +243,61 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 	if port == 0 {
 		port = map[string]int{"http": 80, "https": 443}[pu.Scheme]
 	}
-	rows, err = db.Query(`SELECT id, label FROM requests WHERE host=? AND port=? AND scheme=? AND path=? AND status BETWEEN 200 AND 299 ORDER BY id DESC`,
-		strings.ToLower(pu.Hostname()), port, pu.Scheme, rawPath(u))
-	if err != nil {
-		return err
-	}
+	want := noQuery(u)
 	type fetch struct {
-		id    int64
-		label string
+		id                         int64
+		label, path, ct, ref, dest string
 	}
 	var fetches []fetch
-	for rows.Next() {
-		var f fetch
-		rows.Scan(&f.id, &f.label)
-		fetches = append(fetches, f)
+	var mu sync.Mutex
+	var top int64
+	if err := db.QueryRow("SELECT COALESCE(MAX(id),0) FROM requests").Scan(&top); err != nil {
+		return err
 	}
-	rows.Close()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	eachRange(ctx, 0, top, false, func(from, to int64) {
+		rows, err := db.Query(`SELECT r.id, r.label, r.path, r.ctype, h.raw FROM requests r JOIN headers h ON h.k=r.id*2
+			WHERE r.id > ? AND r.id <= ? AND r.host=? AND r.port=? AND r.scheme=? AND r.status BETWEEN 200 AND 299 AND (r.path=? OR
+			(r.ctype LIKE '%javascript%' OR r.ctype LIKE '%ecmascript%' OR r.ctype LIKE '%text/html%') AND instr(h.raw, ?) > 0)`,
+			from, to, strings.ToLower(pu.Hostname()), port, pu.Scheme, rawPath(u), want)
+		if err != nil {
+			cancel(err)
+			return
+		}
+		defer rows.Close()
+		var found []fetch
+		for rows.Next() {
+			var f fetch
+			var hdrs string
+			rows.Scan(&f.id, &f.label, &f.path, &f.ct, &hdrs)
+			// Cloned, or each keeps all the headers in memory.
+			f.ref, f.dest = strings.Clone(headerValue(hdrs, "Referer")), strings.Clone(headerValue(hdrs, "Sec-Fetch-Dest"))
+			found = append(found, f)
+		}
+		if err := rows.Err(); err != nil {
+			cancel(err)
+		}
+		mu.Lock()
+		fetches = append(fetches, found...)
+		mu.Unlock()
+	})
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	slices.SortFunc(fetches, func(a, b fetch) int { return cmp.Compare(b.id, a.id) })
 	self := origin(u)
 	seen := map[string]bool{}
 	var by []string
 	for _, f := range fetches {
-		raw := getHeaders(db, f.id, 0)
-		ref := headerValue(raw, "Referer")
-		if ref == "" {
+		if f.path != rawPath(u) || f.ref == "" {
 			continue
 		}
-		from := noQuery(ref)
-		if o := origin(ref); o != self {
+		from := noQuery(f.ref)
+		if o := origin(f.ref); o != self {
 			from = "origin " + o
 		}
-		dest := headerValue(raw, "Sec-Fetch-Dest")
-		key := fmt.Sprintf("%s  %s  %s", or(f.label, "-"), or(dest, "-"), from)
+		key := fmt.Sprintf("%s  %s  %s", or(f.label, "-"), or(f.dest, "-"), from)
 		if !seen[key] {
 			seen[key] = true
 			by = append(by, fmt.Sprintf("  #%d  %s", f.id, key))
@@ -286,42 +317,17 @@ func staticInfo(db *sql.DB, tg *target, arg string, limit int) error {
 		files[p] = true
 	}
 	rows.Close()
-	// A cross-origin Referer names only an origin, never a page, so only
-	// same-origin requests count.
-	rows, err = db.Query(`SELECT id, scheme, host, port, path, ctype FROM requests WHERE status BETWEEN 200 AND 299 AND
-		(ctype LIKE '%javascript%' OR ctype LIKE '%ecmascript%' OR ctype LIKE '%text/html%') ORDER BY id DESC`)
-	if err != nil {
-		return err
-	}
-	type cand struct {
-		id   int64
-		path string
-	}
-	var cands []cand
-	for rows.Next() {
-		var r row
-		var ct string
-		rows.Scan(&r.id, &r.scheme, &r.host, &r.port, &r.path, &ct)
-		if r.scheme+"://"+r.authority() != self {
-			continue
-		}
-		ct = strings.ToLower(ct)
-		js := strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript")
-		if mp, ok := mirrorPath(r.host, r.port, r.path, js); ok && files[mp] && mp != path {
-			cands = append(cands, cand{r.id, mp})
-		}
-	}
-	rows.Close()
-	want := noQuery(u)
 	loaded := map[string]bool{}
 	var loads []string
-	for _, c := range cands {
-		if loaded[c.path] {
+	for _, f := range fetches {
+		ct := strings.ToLower(f.ct)
+		js := strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript")
+		if !js && !strings.Contains(ct, "text/html") || noQuery(f.ref) != want {
 			continue
 		}
-		if noQuery(headerValue(getHeaders(db, c.id, 0), "Referer")) == want {
-			loaded[c.path] = true
-			loads = append(loads, fmt.Sprintf("  #%d  %s", c.id, c.path))
+		if mp, ok := mirrorPath(pu.Hostname(), port, f.path, js); ok && files[mp] && mp != path && !loaded[mp] {
+			loaded[mp] = true
+			loads = append(loads, fmt.Sprintf("  #%d  %s", f.id, mp))
 		}
 	}
 	if list("loads (mirrored files whose requests had this URL as Referer)", loads, limit) || cutAny {
