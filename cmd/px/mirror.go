@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/index"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
+	"github.com/go-git/go-git/v5/storage/filesystem"
 	"golang.org/x/net/html"
 )
 
@@ -64,6 +66,9 @@ type mirror struct {
 	done    chan struct{}
 	repo    *git.Repository
 	pending map[string]change // changed files no commit holds yet; the committer's once it runs
+
+	gitMu  sync.Mutex // held by a commit, and while git deletes loose objects
+	pruned bool       // git deleted some since go-git last looked for packs
 
 	mu      sync.Mutex
 	cur     map[string]string // path -> body hash it holds
@@ -510,6 +515,8 @@ func (m *mirror) committer() {
 		}
 		m.pending = map[string]change{}
 	}
+	var packing atomic.Bool
+	var packedAt time.Time
 	for {
 		select {
 		case c, ok := <-m.changes:
@@ -530,8 +537,78 @@ func (m *mirror) committer() {
 			timer.Reset(time.Until(due))
 		case <-timer.C:
 			flush()
+			if time.Since(packedAt) > time.Hour && packing.CompareAndSwap(false, true) {
+				packedAt = time.Now()
+				go func() {
+					defer packing.Store(false)
+					if err := m.pack(10_000); err != nil {
+						log.Printf("mirror pack: %v", err)
+					}
+				}()
+			}
 		}
 	}
+}
+
+// pack moves the mirror's loose objects, a file each, into a pack file with
+// the user's git: go-git's packer holds them all in memory. 50,000 took 60 s at
+// low priority and 73 MB, and shrank from 473 MB to 152 MB. Like git's own
+// background task, it deletes an object's file only in the run after the one
+// that packed it, so a commit meanwhile finds it either way. A run that is cut
+// short changes nothing, and a later one does its work.
+func (m *mirror) pack(least int) error {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return nil // the objects stay loose
+	}
+	// Without the command line tools, a Mac's git only opens a window to install them.
+	if gitBin == "/usr/bin/git" && runtime.GOOS == "darwin" && exec.Command("xcode-select", "-p").Run() != nil {
+		return nil
+	}
+	dir := filepath.Join(m.dir, ".git")
+	run := func(in string, args ...string) error {
+		cmd := exec.Command("nice", append([]string{"-n", "10", gitBin, "--git-dir=" + dir}, args...)...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + os.DevNull} // no GIT_* that names another repo
+		cmd.Stdin = strings.NewReader(in)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+		}
+		return nil
+	}
+	// What a run left that was killed or filled the disk: git never looks at it.
+	packs := filepath.Join(dir, "objects", "pack")
+	entries, _ := os.ReadDir(packs)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && strings.HasPrefix(e.Name(), "tmp_") && time.Since(info.ModTime()) > time.Hour {
+			os.Remove(filepath.Join(packs, e.Name()))
+		}
+	}
+	// git also deletes folders this empties, one of which a commit may be about
+	// to move an object into. go-git must then look for the packs again.
+	m.gitMu.Lock()
+	err = run("", "prune-packed", "--quiet")
+	m.pruned = true
+	m.gitMu.Unlock()
+	if err != nil {
+		return err
+	}
+	const most = 50_000
+	var loose []string
+	for i := 0; i < 256 && len(loose) < most; i++ {
+		d := fmt.Sprintf("%02x", i)
+		entries, _ := os.ReadDir(filepath.Join(dir, "objects", d))
+		for _, e := range entries {
+			// Not a temporary file, nor an empty one a power cut left: git gives up at it.
+			if info, err := e.Info(); err == nil && len(e.Name()) == 38 && info.Size() > 0 {
+				loose = append(loose, d+e.Name())
+			}
+		}
+	}
+	if len(loose) < least {
+		return nil
+	}
+	return run(strings.Join(loose, "\n")+"\n", "-c", "pack.threads=1", "-c", "pack.windowMemory=32m", "-c", "core.bigFileThreshold=1m",
+		"pack-objects", "--quiet", filepath.Join(packs, "pack"))
 }
 
 // heldIndex keeps the git index in memory while a commit adds its files.
@@ -548,6 +625,12 @@ func (s *heldIndex) SetIndex(idx *index.Index) error { s.idx = idx; return nil }
 // commit adds each path with SkipStatus (without it go-git re-hashes the
 // whole worktree per Add) and records the versions.
 func (m *mirror) commit(files map[string]change) (string, error) {
+	m.gitMu.Lock()
+	defer m.gitMu.Unlock()
+	if s, ok := m.repo.Storer.(*filesystem.Storage); ok && m.pruned {
+		s.Reindex() // go-git looks for packs only once
+		m.pruned = false
+	}
 	idx, err := m.repo.Storer.Index()
 	if err != nil {
 		return "", err

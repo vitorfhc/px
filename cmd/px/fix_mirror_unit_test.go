@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -394,4 +396,110 @@ func TestFixMirrorDamagedIndex(t *testing.T) {
 		t.Fatalf("the mirror didn't start: %v", err)
 	}
 	m.stop()
+}
+
+// Objects git packs leave their files in the run after, and commits go on
+// meanwhile and keep every version.
+func TestFixMirrorPack(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	t.Setenv("GIT_DIR", t.TempDir()) // px's own environment doesn't pick the repo
+	db, w := testStore(t, t.TempDir())
+	defer db.Close()
+	defer w.close()
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &mirror{dir: dir, w: w, repo: repo}
+	commit := func(n int) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "a.js"), fmt.Appendf(nil, "v%d\n", n), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if h, err := m.commit(map[string]change{"a.js": {path: "a.js", id: int64(n), hash: "x"}}); err != nil || h == "" {
+			t.Fatalf("commit %d: %q %v", n, h, err)
+		}
+	}
+	files := func(glob string) int {
+		l, _ := filepath.Glob(filepath.Join(dir, ".git", "objects", glob))
+		return len(l)
+	}
+	pack := func(least int) {
+		t.Helper()
+		if err := m.pack(least); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(1)
+	commit(2)
+	// An empty object, as a power cut leaves, doesn't keep the others loose, and
+	// what an interrupted run left goes.
+	objects := filepath.Join(dir, ".git", "objects")
+	empty := filepath.Join(objects, "ff", strings.Repeat("f", 38))
+	old, fresh := filepath.Join(objects, "pack", "tmp_pack_old"), filepath.Join(objects, "pack", "tmp_pack_new")
+	os.MkdirAll(filepath.Dir(empty), 0700)
+	for _, p := range []string{empty, old, fresh} {
+		if err := os.WriteFile(p, nil, 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.Chtimes(old, time.Time{}, time.Now().Add(-2*time.Hour))
+	pack(7)
+	if n := files("pack/tmp_pack_old") + 2*files("pack/tmp_pack_new"); n != 2 {
+		t.Errorf("the old temporary pack stayed, or the new one went")
+	}
+	os.Remove(fresh)
+	if n := files("pack/*.pack"); n != 0 {
+		t.Errorf("6 loose objects were packed, under the least of 7")
+	}
+	pack(1)
+	if l, p := files("??/*"), files("pack/*.pack"); l != 7 || p != 1 {
+		t.Errorf("after one run: %d loose objects, %d packs, want 7 and 1", l, p)
+	}
+	// git deletes nothing while a commit runs: that could fail the commit, or
+	// leave a file out of it.
+	m.gitMu.Lock()
+	done := make(chan error)
+	go func() { done <- m.pack(1) }()
+	time.Sleep(300 * time.Millisecond)
+	if l := files("??/*"); l != 7 {
+		t.Errorf("%d loose objects are left beside a commit, want all 7", l)
+	}
+	m.gitMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if l, p := files("??/*"), files("pack/*.pack"); l != 1 || p != 1 {
+		t.Errorf("after two runs: %d loose objects, %d packs, want the empty one and 1", l, p)
+	}
+	commit(3)                                       // its parent is only in the pack
+	if repo, err = git.PlainOpen(dir); err != nil { // it looks for packs again
+		t.Fatal(err)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 3
+	log.ForEach(func(c *object.Commit) error {
+		f, err := c.File("a.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := f.Contents(); s != fmt.Sprintf("v%d\n", n) {
+			t.Errorf("version %d holds %q", n, s)
+		}
+		n--
+		return nil
+	})
+	if n != 0 {
+		t.Errorf("%d versions are missing", n)
+	}
 }
