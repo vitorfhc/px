@@ -189,9 +189,14 @@ type writer struct {
 
 func newWriter(db *sql.DB) (*writer, error) {
 	w := &writer{db: db, flushc: make(chan chan struct{})}
-	// px prune keeps the highest id and seq in meta, so neither is handed out twice.
-	if err := db.QueryRow(`SELECT max(COALESCE(MAX(id),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_id')),
-		max(COALESCE(MAX(seq),0), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')), COUNT(*) FROM requests`).Scan(&w.nextID, &w.seq, &w.rows); err != nil {
+	// px prune keeps the highest id and seq in meta, so neither is handed out
+	// twice. Each MAX stands alone: beside another, SQLite reads every row for it.
+	if err := db.QueryRow(`SELECT max((SELECT COALESCE(MAX(id),0) FROM requests), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_id')),
+		max((SELECT COALESCE(MAX(seq),0) FROM requests), (SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq'))`).Scan(&w.nextID, &w.seq); err != nil {
+		return nil, err
+	}
+	// Once 'gone' is there this reads no index, and saves the same value again.
+	if err := db.QueryRow(countRows).Scan(&w.rows); err != nil {
 		return nil, err
 	}
 	if _, err := db.Exec(`INSERT INTO meta(k,v) VALUES('gone',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, w.nextID-w.rows); err != nil {
@@ -544,8 +549,9 @@ func recoverStore(db *sql.DB, dir string) error {
 			return err
 		}
 	}
+	// seq stays 0 until a row is final, so its index finds the pending ones.
 	if _, err := db.Exec(`UPDATE requests SET state='aborted', seq=id+max((SELECT COALESCE(MAX(seq),0) FROM requests),
-		(SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')) WHERE state='pending'`); err != nil {
+		(SELECT COALESCE(MAX(v),0) FROM meta WHERE k='max_seq')) WHERE seq=0 AND state='pending'`); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(tmp); err != nil {

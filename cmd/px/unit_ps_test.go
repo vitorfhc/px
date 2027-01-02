@@ -92,7 +92,10 @@ func TestPsReadsNoStore(t *testing.T) {
 	meta("DELETE FROM meta WHERE k='gone'")
 	want("t  1  -  0  0")
 	write()
-	// A wrong one shows that px ps reads it, not the index.
+	// A wrong one shows that px ps reads it, not the index, and that opening the
+	// store, which every px start waits for, doesn't count the rows again.
 	meta("UPDATE meta SET v=v-1000 WHERE k='gone'")
+	want("t  1001  -  0  0")
+	write()
 	want("t  1001  -  0  0")
 }
