@@ -551,22 +551,26 @@ func setupStop(fs *flag.FlagSet) func([]string) error {
 	}
 }
 
-const psHelp = `px ps
+const psHelp = `px ps [--size]
 
 First line: whether px is running, with its address and pid. Then one line
 per target: name, requests, store size, mirrored files, mirror jobs dropped
-when its queue was full, and the last request time.
+when its queue was full, and the last request time. It answers at once
+however big the stores are, so STORE is "-" unless --size asks for it.
 
 Flags:
   -t NAME   only this target
+  --size    add up each store's size, to see what to prune: it looks at every
+            file, about 20 s per 500,000, and prints each target when done
 
 Examples:
   px ps
-  px ps -t acme
+  px ps -t acme --size
   px ps | awk 'NR > 2 {print $1}'
 `
 
 func setupPs(fs *flag.FlagSet) func([]string) error {
+	withSize := fs.Bool("size", false, "")
 	return func(args []string) error {
 		if len(args) > 0 {
 			return usage("px ps takes no arguments")
@@ -594,20 +598,29 @@ func setupPs(fs *flag.FlagSet) func([]string) error {
 			return nil
 		}
 		stdout.printf("TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST\n")
+		stdout.flush() // --size takes a while: show each line once it is ready
 		now := time.Now()
 		for _, tg := range list {
 			var n, mirrored, dropped, last int64
 			if db, err := openRead(tg.dir); err == nil {
-				db.QueryRow("SELECT COUNT(*), COALESCE(MAX(start_ms),0) FROM requests").Scan(&n, &last)
+				db.QueryRow(countRows).Scan(&n)
+				db.QueryRow("SELECT COALESCE(MAX(start_ms),0) FROM requests").Scan(&last)
 				db.QueryRow("SELECT COUNT(*) FROM static_files").Scan(&mirrored)
 				db.QueryRow("SELECT v FROM meta WHERE k='mirror_dropped'").Scan(&dropped)
 				db.Close()
 			}
-			lastS := "-"
+			storeS, lastS := "-", "-"
+			if *withSize {
+				storeS = size(dirSize(tg.dir))
+			}
 			if last > 0 {
 				lastS = clock(last, now)
 			}
-			stdout.printf("%s  %d  %s  %d  %d  %s\n", tg.name, n, size(dirSize(tg.dir)), mirrored, dropped, lastS)
+			stdout.printf("%s  %d  %s  %d  %d  %s\n", tg.name, n, storeS, mirrored, dropped, lastS)
+			stdout.flush()
+		}
+		if !*withSize {
+			note("store sizes: px ps --size (looks at every file: slow on a big store)")
 		}
 		return nil
 	}

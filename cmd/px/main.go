@@ -72,7 +72,7 @@ Commands (px CMD --help gives flags and examples):
   start    px start                         start px on 127.0.0.1:8090 in the background
   serve    px serve                         the same, in the foreground
   stop     px stop                          stop it, every target with it (only if you started it)
-  ps       px ps                            whether px runs; targets and store sizes
+  ps       px ps                            whether px runs; the targets (--size: store sizes)
   target   px target add acme               add a target: its own store and mirror
   env      eval "$(px env -t acme --label me)" && curl https://acme.com/
   ca       px ca                            CA path, SPKI hash, trust command

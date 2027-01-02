@@ -54,7 +54,8 @@ stderr (dimmed in the images).
 $ px ps
 px running on 127.0.0.1:8090, pid 74724
 TARGET  REQUESTS  STORE  MIRROR  DROPPED  LAST
-acme  8  221.1K  4  0  16:49:18
+acme  8  -  4  0  16:49:18
+px: store sizes: px ps --size (looks at every file: slow on a big store)
 $ px hosts
 px: target acme
 4  16:49:18  app.acme.local
@@ -352,8 +353,9 @@ its path and two ways to trust it, without running either:
 ## Day to day
 
 - After a reboot or `px stop`, pages in px profiles fail with a proxy error
-  until `px start` (or `px autostart on`, once). `px ps` lists the targets and their store sizes.
-- Free space: `px ps` shows store sizes; `px stop`,
+  until `px start` (or `px autostart on`, once). `px ps` lists the targets.
+- Free space: `px ps --size` adds up each store's files (about 20 s per
+  500,000), which plain `px ps` skips so that it answers at once; `px stop`,
   `px prune -t NAME --before 7d`, then `px start`. Stopping px pauses every
   target.
 - Delete a target: `px stop`, remove `~/.px/targets/NAME` and any `--mirror`

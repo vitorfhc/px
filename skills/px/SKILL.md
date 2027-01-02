@@ -33,7 +33,7 @@ a label. `px CMD --help` lists every flag; this file gives the workflows.
 ## Join a target
 
 ```sh
-px ps                 # whether px runs; the targets and their store sizes
+px ps                 # whether px runs, and the targets; --size adds store sizes (slow)
 px start && px target add acme    # only when px isn't running, or acme isn't listed
 ```
 
