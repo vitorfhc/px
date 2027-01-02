@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"flag"
@@ -88,7 +89,7 @@ func setupPrune(fset *flag.FlagSet) func([]string) error {
 		}
 		defer db.Close()
 		var ids []int64
-		if err := scan(db, tg.dir, f, w, true, 0, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
+		if err := scan(context.Background(), db, tg.dir, f, w, true, 0, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
 			return err
 		}
 		tx, err := db.Begin()

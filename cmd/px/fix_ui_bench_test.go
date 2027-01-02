@@ -31,7 +31,7 @@ const els = {};
 const ctx = vm.createContext({
   document: { getElementById: (id) => (els[id] = els[id] || new El()), createElement: (t) => new El(t), createDocumentFragment: () => new El(), addEventListener() {}, activeElement: new El(), hidden: true },
   console, URL, location: { origin: 'http://127.0.0.1:1', href: 'http://127.0.0.1:1/' }, history: { replaceState() {} },
-  fetch: () => new Promise(() => {}), setTimeout: () => 0, clearTimeout() {}, matchMedia: () => ({ matches: false }),
+  AbortController, fetch: () => new Promise(() => {}), setTimeout: () => 0, clearTimeout() {}, matchMedia: () => ({ matches: false }),
   localStorage: { getItem() { return null; }, setItem() {} }, navigator: {},
 });
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);

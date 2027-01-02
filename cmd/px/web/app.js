@@ -20,10 +20,10 @@ const h = (tag, cls, ...kids) => {
     history.replaceState(null, '', u.pathname + u.search + u.hash);
   }
 }
-const api = async (path, params) => {
+const api = async (path, params, signal) => {
   const u = new URL('/api/' + path, location.origin);
   for (const [k, v] of Object.entries(params || {})) if (v !== '' && v != null) u.searchParams.set(k, v);
-  const r = await fetch(u, { headers: { Authorization: 'Bearer ' + (localStorage.getItem('px.token') || '') } });
+  const r = await fetch(u, { signal, headers: { Authorization: 'Bearer ' + (localStorage.getItem('px.token') || '') } });
   // Errors can be plain text (a 401 or a bad Host), so parse JSON only when it is.
   const text = await r.text();
   let j = null;
@@ -37,6 +37,7 @@ const S = {
   target: '', q: '', host: '', status: '', live: true,
   rows: new Map(), els: new Map(), cursor: 0, oldest: 0, more: false,
   sel: 0, tab: 'resp', unseen: 0, gen: 0, loading: false, watch: new Set(),
+  abort: new AbortController(), // ends what the last filters still search for
 };
 const list = $('list');
 
@@ -166,11 +167,13 @@ const params = () => ({ target: S.target, q: S.q, host: S.host, status: S.status
 
 async function reload() {
   const gen = ++S.gen;
+  S.abort.abort();
+  const { signal } = S.abort = new AbortController();
   S.loading = true; S.watch.clear();
   S.rows.clear(); S.els.clear(); list.replaceChildren(); S.unseen = 0; showPill();
   $('empty').classList.add('hidden');
   try {
-    const j = await api('requests', { ...params(), limit: 60 });
+    const j = await api('requests', { ...params(), limit: 60 }, signal);
     if (gen !== S.gen) return;
     S.cursor = j.max_id; S.more = j.more;
     for (const id of j.pending) S.watch.add(id);
@@ -182,7 +185,7 @@ async function reload() {
       ? 'Nothing matches these filters.'
       : 'No traffic yet. Send requests through px: eval "$(px env -t ' + S.target + ' --label me)" && curl https://example.com';
     setDot('ok');
-  } catch (e) { fail(e); }
+  } catch (e) { if (gen === S.gen) fail(e); }
   if (gen === S.gen) S.loading = false;
 }
 let loadingOlder = false;
@@ -191,12 +194,12 @@ async function loadOlder() {
   loadingOlder = true;
   const gen = S.gen;
   try {
-    const j = await api('requests', { ...params(), limit: 60, before_id: S.oldest });
+    const j = await api('requests', { ...params(), limit: 60, before_id: S.oldest }, S.abort.signal);
     if (gen === S.gen) {
       S.more = j.more; append(j.rows);
       for (const id of j.pending) S.watch.add(id);
     }
-  } catch (e) { fail(e); }
+  } catch (e) { if (gen === S.gen) fail(e); }
   loadingOlder = false;
 }
 
@@ -210,9 +213,9 @@ function fail(e) { console.warn(e); setDot('bad'); }
 
 async function poll() {
   if (S.live && !document.hidden && S.target && !S.loading) {
-    const gen = S.gen;
+    const gen = S.gen, { signal } = S.abort;
     try {
-      const j = await api('requests', { ...params(), after_id: S.cursor, limit: 200 });
+      const j = await api('requests', { ...params(), after_id: S.cursor, limit: 200 }, signal);
       if (gen === S.gen) {
         S.cursor = Math.max(S.cursor, j.more ? (j.rows[0]?.id || S.cursor) : j.max_id);
         prepend(j.rows);
@@ -224,7 +227,7 @@ async function poll() {
         const ids = [...open].sort((a, b) => b - a);
         for (let k = 0; k < ids.length && gen === S.gen; k += 200) {
           const chunk = ids.slice(k, k + 200);
-          const u = await api('requests', { ...params(), ids: chunk.join(',') });
+          const u = await api('requests', { ...params(), ids: chunk.join(',') }, signal);
           if (gen !== S.gen) break;
           for (const r of u.rows) {
             const was = S.rows.get(r.id);
@@ -241,7 +244,7 @@ async function poll() {
         }
         setDot('ok');
       }
-    } catch (e) { fail(e); }
+    } catch (e) { if (gen === S.gen) fail(e); }
   }
   setTimeout(poll, 1000);
 }

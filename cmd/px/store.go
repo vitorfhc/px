@@ -102,7 +102,11 @@ func openRead(dir string) (*sql.DB, error) {
 	if _, err := os.Stat(p); err != nil {
 		return nil, usage("no store in %s yet: px target add %s", dir, filepath.Base(dir))
 	}
-	return sql.Open("sqlite", dsn(p, "mode=ro&_pragma=busy_timeout(10000)"))
+	db, err := sql.Open("sqlite", dsn(p, "mode=ro&_pragma=busy_timeout(10000)"))
+	if err == nil {
+		db.SetMaxIdleConns(readers) // or eachRange and scan open connections over and over
+	}
+	return db, err
 }
 
 type row struct {

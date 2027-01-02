@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -46,7 +48,7 @@ func count(t *testing.T, dir string, f *filters) int {
 	}
 	defer db.Close()
 	n := 0
-	if err := scan(db, dir, f, w, false, 0, 0, func(*row) bool { n++; return true }); err != nil {
+	if err := scan(context.Background(), db, dir, f, w, false, 0, 0, func(*row) bool { n++; return true }); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -99,7 +101,7 @@ func TestRegexFiltersConcurrent(t *testing.T) {
 					return
 				}
 				n := 0
-				err = scan(rdb, dir, f, wh, false, 0, 0, func(*row) bool { n++; return true })
+				err = scan(context.Background(), rdb, dir, f, wh, false, 0, 0, func(*row) bool { n++; return true })
 				rdb.Close()
 				if err != nil || n != 1 {
 					errs <- fmt.Errorf("%s: %d rows, %v", f.label, n, err)
@@ -436,14 +438,11 @@ func TestSinceClockSetBack(t *testing.T) {
 	wh, _ := f.build()
 	var ids []int64
 	wh.ahead = true
-	if err := scan(rdb, dir, f, wh, false, 2200, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
+	if err := scan(context.Background(), rdb, dir, f, wh, false, 2200, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
 		t.Fatal(err)
 	}
 	if len(ids) != 699 || ids[0] != 2199 || ids[98] != 2101 || ids[99] != 600 || ids[698] != 1 {
 		t.Errorf("--since 1h --before-id 2200: %d rows, from %v", len(ids), ids[:min(3, len(ids))])
-	}
-	for _, asc := range []bool{false, true} { // it ends by itself, past either end
-		readAhead(t.Context(), rdb, 700, 0, asc)
 	}
 }
 
@@ -465,6 +464,141 @@ func TestFloorPays(t *testing.T) {
 	} {
 		if got := c.f.floorPays(top-c.period, top); got != c.want {
 			t.Errorf("host %q, ws %v, %d rows in the period: %v", c.f.host, c.f.ws, c.period, got)
+		}
+	}
+}
+
+// eachRange gives every id from lo+1 to hi exactly once, newest first or oldest
+// first, and a cancelled context ends it.
+func TestEachRange(t *testing.T) {
+	for _, c := range [][2]int64{{0, 0}, {5, 5}, {9, 3}, {0, 1}, {0, 20_000}, {7, 45_123}} {
+		for _, asc := range []bool{false, true} {
+			var mu sync.Mutex
+			got := map[int64]int64{}
+			eachRange(t.Context(), c[0], c[1], asc, func(from, to int64) {
+				mu.Lock()
+				got[from] = to
+				mu.Unlock()
+			})
+			at := c[0]
+			for range got {
+				if got[at] <= at {
+					break
+				}
+				at = got[at]
+			}
+			if at != max(c[0], c[1]) || (c[1] <= c[0]) != (len(got) == 0) {
+				t.Errorf("%v, asc %v: %v", c, asc, got)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	eachRange(ctx, 0, 100_000, false, func(from, to int64) { t.Error("ran after the end") })
+}
+
+// --req and --resp search several bodies at once, and still list the matches in
+// order, up to the limit. A search whose reader has gone ends.
+func TestBodySearchOrder(t *testing.T) {
+	dir := t.TempDir()
+	db, w := testStore(t, dir)
+	part := filepath.Join(dir, "part")
+	for i := range 700 {
+		body := fmt.Sprintf("body %d", i)
+		if i%3 == 0 {
+			body += " needle"
+		}
+		if i == 0 { // larger than what is searched in memory, the match across its end
+			body = strings.Repeat("x", 4<<20-3) + "needle"
+		}
+		if err := os.WriteFile(part, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		hash, n, _ := hashFile(part)
+		if err := storeBody(dir, part, hash); err != nil {
+			t.Fatal(err)
+		}
+		id := w.begin(&row{host: "h", start: 1}, "")
+		w.finish(row{id: id, state: "done", respHash: hash, respLen: n}, "", nil)
+	}
+	w.close()
+	db.Close()
+	rdb, err := openRead(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdb.Close()
+	f := &filters{resp: "needle"}
+	for _, limit := range []int{5, 1000} {
+		wh, err := f.build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []int64
+		if err := scan(t.Context(), rdb, dir, f, wh, false, 0, limit, func(r *row) bool { ids = append(ids, r.id); return len(ids) < limit }); err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != min(limit, 234) {
+			t.Errorf("limit %d: %d rows", limit, len(ids))
+		}
+		for i, id := range ids {
+			if id != int64(700-3*i) {
+				t.Fatalf("limit %d: row %d is %d, want %d", limit, i, id, 700-3*i)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	wh, _ := f.build()
+	n := 0
+	err = scan(ctx, rdb, dir, f, wh, false, 0, 0, func(*row) bool { n++; cancel(); return true })
+	if !errors.Is(err, context.Canceled) || n > 8*readers {
+		t.Errorf("a cancelled search ended with %v after %d rows", err, n)
+	}
+}
+
+// px hosts counts from the host index alone: reading each row for its time took
+// over 16 s on a big store. The time is that of the host's newest request.
+func TestHostsTimes(t *testing.T) {
+	pruneTarget(t)
+	dir := targetDir("t")
+	db, w := testStore(t, dir)
+	noon := time.Date(2026, 5, 4, 12, 0, 0, 0, time.Local)
+	for i, h := range []string{"a.test", "b.test", "a.test", "b.test", "b.test"} {
+		id := w.begin(&row{host: h, method: "GET", start: noon.Add(time.Duration(i) * time.Hour).UnixMilli()}, "")
+		w.respond(id, 200+i%2, "", 0, "", "", "http")
+	}
+	w.close()
+	db.Close()
+	for _, c := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, []string{"3  ", "16:00  b.test", "2  ", "14:00  a.test"}},
+		{[]string{"--status", "200"}, []string{"2  ", "14:00  a.test", "1  ", "16:00  b.test"}},
+		{[]string{"--host", `a\.test`}, []string{"2  ", "14:00  a.test"}},
+		{[]string{"--since", noon.Add(90 * time.Minute).Format(time.RFC3339)}, []string{"2  ", "16:00  b.test", "1  ", "14:00  a.test"}},
+	} {
+		out, _ := fixCapture(func() {
+			fs := flag.NewFlagSet("hosts", flag.ContinueOnError)
+			run := setupHosts(fs)
+			if err := fs.Parse(c.args); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+		at := 0
+		for _, s := range c.want {
+			i := strings.Index(out[at:], s)
+			if i < 0 {
+				t.Errorf("px hosts %v lacks %q in order:\n%s", c.args, s, out)
+				break
+			}
+			at += i + len(s)
+		}
+		if n := strings.Count(out, "\n"); n != len(c.want)/2 {
+			t.Errorf("px hosts %v: %d lines", c.args, n)
 		}
 	}
 }

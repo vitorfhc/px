@@ -329,7 +329,7 @@ func (u *uiServer) targets(w http.ResponseWriter) {
 	for _, tg := range listTargets() {
 		item := t{Name: tg.name}
 		if _, db, err := u.store(tg.name); err == nil {
-			db.QueryRow("SELECT COUNT(*) FROM requests").Scan(&item.Requests)
+			db.QueryRow(countRows).Scan(&item.Requests)
 			db.Close()
 		}
 		out = append(out, item)
@@ -432,7 +432,8 @@ func (u *uiServer) list(w http.ResponseWriter, r *http.Request) {
 	pend := pendingIDs(db, lo, hi)
 	testHookUIRead()
 	out := []uiRow{}
-	err = scan(db, tg.dir, f, w2, asc, bound, limit, func(x *row) bool {
+	w2.ahead = true
+	err = scan(r.Context(), db, tg.dir, f, w2, asc, bound, limit, func(x *row) bool { // the page drops a search for the next one
 		out = append(out, toUIRow(x))
 		return len(out) < limit
 	})
@@ -689,7 +690,7 @@ func (u *uiServer) hosts(w http.ResponseWriter, r *http.Request) {
 		N    int    `json:"n"`
 	}
 	out := []h{}
-	rows, err := db.Query("SELECT host, COUNT(*) c FROM requests GROUP BY host ORDER BY c DESC, host LIMIT 100")
+	rows, err := db.QueryContext(r.Context(), "SELECT host, COUNT(*) c FROM requests GROUP BY host ORDER BY c DESC, host LIMIT 100")
 	if err != nil {
 		u.failErr(w, err)
 		return

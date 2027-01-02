@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -284,8 +286,9 @@ func (w *where) sql() string {
 
 // scan walks matching rows by id, newest first (or oldest first with asc),
 // calling fn until it returns false. Body filters are checked in Go, a page
-// at a time, so no read transaction stays open while bodies are decoded.
-func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, limit int, fn func(*row) bool) error {
+// at a time, so no read transaction stays open while bodies are decoded. It
+// ends early with ctx.
+func scan(ctx context.Context, db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, limit int, fn func(*row) bool) error {
 	if err := w.resolveHosts(db); err != nil {
 		return err
 	}
@@ -298,15 +301,14 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 	if !bodies && limit > 0 && limit < page {
 		page = limit
 	}
-	cache := map[string]bool{}
+	match := f.bodyMatcher(db, dir)
 	// Newest first, --since ends the scan at the oldest id of the period, where
 	// start_ms alone would have SQLite read on to the first row. The first 1,000
 	// rows of the period name that id, unless the clock was set back.
 	var floor sql.NullInt64
 	if w.since > 0 && !asc {
 		var top int64
-		if err := db.QueryRow(`SELECT MIN(id), (SELECT COALESCE(MAX(id),0) FROM requests) FROM (SELECT id FROM requests
-			INDEXED BY requests_start WHERE start_ms >= ? ORDER BY start_ms LIMIT 1000)`, w.since).Scan(&floor, &top); err != nil || !floor.Valid {
+		if err := db.QueryRowContext(ctx, `SELECT MIN(id), (SELECT COALESCE(MAX(id),0) FROM requests) FROM `+periodStart, w.since).Scan(&floor, &top); err != nil || !floor.Valid {
 			return err
 		}
 		if !f.floorPays(floor.Int64, top) {
@@ -331,22 +333,27 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 			if asc {
 				lo, hi = bound, 0
 			}
-			ctx, cancel := context.WithCancel(context.Background())
-			t := time.AfterFunc(100*time.Millisecond, func() { readAhead(ctx, db, lo, hi, asc) })
-			stop = func() { t.Stop(); cancel() }
+			stop = startAhead(ctx, db, lo, hi, asc)
 		}
-		batch, err := readPage(db, q, args)
+		batch, err := readPage(ctx, db, q, args)
 		stop()
 		if err != nil {
 			return err
 		}
-		for _, r := range batch {
-			bound = r.id
-			if bodies && !(bodyMatch(db, dir, r, 0, f.reqRE, cache) && bodyMatch(db, dir, r, 1, f.respRE, cache)) {
-				continue
+		// A few at a time, so that a small --limit doesn't decode a whole page.
+		for rows := range slices.Chunk(batch, 8*readers) {
+			matched := make([]bool, len(rows))
+			if bodies {
+				each(len(rows), func(i int) { matched[i] = ctx.Err() == nil && match(rows[i]) })
 			}
-			if !fn(r) {
-				return nil
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for i, r := range rows {
+				bound = r.id
+				if (!bodies || matched[i]) && !fn(r) {
+					return nil
+				}
 			}
 		}
 		if len(batch) < page {
@@ -355,7 +362,7 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 			}
 			// Rows from before the clock was set back. +id, or SQLite walks the ids.
 			var below sql.NullInt64
-			if err := db.QueryRow("SELECT MIN(+id) FROM requests INDEXED BY requests_start WHERE start_ms >= ? AND id < ?",
+			if err := db.QueryRowContext(ctx, "SELECT MIN(+id) FROM requests INDEXED BY requests_start WHERE start_ms >= ? AND id < ?",
 				w.since, floor.Int64).Scan(&below); err != nil || !below.Valid {
 				return err
 			}
@@ -366,6 +373,9 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 		}
 	}
 }
+
+// periodStart is the first 1,000 rows of a period.
+const periodStart = "(SELECT id FROM requests INDEXED BY requests_start WHERE start_ms >= ? ORDER BY start_ms LIMIT 1000)"
 
 // floorPays reports whether ending a scan at the id floor saves more than it
 // costs: once the rows run out, a pass over the time index of the whole period,
@@ -379,8 +389,8 @@ func (f *filters) floorPays(floor, top int64) bool {
 	return top-floor <= saved
 }
 
-func readPage(db *sql.DB, q string, args []any) ([]*row, error) {
-	rows, err := db.Query(q, args...)
+func readPage(ctx context.Context, db *sql.DB, q string, args []any) ([]*row, error) {
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -396,43 +406,74 @@ func readPage(db *sql.DB, q string, args []any) ([]*row, error) {
 	return batch, rows.Err()
 }
 
-// readAhead reads the rows from id lo to hi, or to the newest if hi is 0, into
-// the system's file cache ahead of a scan, eight ranges at once, until ctx ends. Rows lie scattered between headers, so
-// a filter that matches little waits for one small read after another: 20 s on
-// a store of 2.9M requests, 5 s with this.
-func readAhead(ctx context.Context, db *sql.DB, lo, hi int64, asc bool) {
-	var top int64
-	if db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM requests").Scan(&top) != nil {
-		return
-	}
-	if hi == 0 || hi > top {
-		hi = top
-	}
-	const size = 20000
+// readers is how many goroutines read a store at once. Its rows lie scattered
+// between headers, so reading many waits for one small read after another: for
+// the disk, so a machine with few CPUs needs as many.
+const readers = 8
+
+// each calls fn for 0 to n-1, several at once.
+func each(n int, fn func(int)) {
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range 8 {
+	for range min(n, readers) {
 		wg.Go(func() {
-			for ctx.Err() == nil {
-				k := next.Add(1)
-				from := hi - k*size
-				if asc {
-					from = lo + (k-1)*size
-				}
-				if from >= hi || from+size <= lo {
-					return
-				}
-				var n int64
-				db.QueryRowContext(ctx, "SELECT COUNT(ttfb_ms) FROM requests NOT INDEXED WHERE id > ? AND id <= ?", from, from+size).Scan(&n)
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				fn(i)
 			}
 		})
 	}
 	wg.Wait()
 }
 
-// bodyMatch checks a side's headers, then its decoded body, decoding each
-// body hash once per side and query: each side has its own pattern.
-func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cache map[string]bool) bool {
+// eachRange calls fn for the ranges of ids, from < id <= to, that make up lo to
+// hi, several at once, the lowest first with asc and else the highest, until
+// ctx ends.
+func eachRange(ctx context.Context, lo, hi int64, asc bool, fn func(from, to int64)) {
+	const size = 20000
+	each(int((hi-lo+size-1)/size), func(i int) {
+		from := lo + int64(i)*size
+		if !asc {
+			from = hi - int64(i+1)*size
+		}
+		if ctx.Err() == nil {
+			fn(max(lo, from), min(hi, from+size))
+		}
+	})
+}
+
+// startAhead reads the rows from id lo to hi, or to the newest if hi is 0, into
+// the system's file cache ahead of a query that takes over 100 ms, until stop is
+// called. A query that matches little then takes 3 s on a store of 2.9M
+// requests, not 16 s.
+func startAhead(ctx context.Context, db *sql.DB, lo, hi int64, asc bool) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	t := time.AfterFunc(100*time.Millisecond, func() {
+		var top int64
+		if db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM requests").Scan(&top) != nil {
+			return
+		}
+		if hi == 0 || hi > top {
+			hi = top
+		}
+		eachRange(ctx, lo, hi, asc, func(from, to int64) {
+			var n int64
+			db.QueryRowContext(ctx, "SELECT COUNT(ttfb_ms) FROM requests NOT INDEXED WHERE id > ? AND id <= ?", from, to).Scan(&n)
+		})
+	})
+	return func() { t.Stop(); cancel() }
+}
+
+// bodyMatcher returns the check for --req and --resp. It decodes each body hash
+// once per side: each side has its own pattern. Goroutines can share it.
+func (f *filters) bodyMatcher(db *sql.DB, dir string) func(*row) bool {
+	var cache sync.Map
+	return func(r *row) bool {
+		return bodyMatch(db, dir, r, 0, f.reqRE, &cache) && bodyMatch(db, dir, r, 1, f.respRE, &cache)
+	}
+}
+
+// bodyMatch checks a side's headers, then its decoded body.
+func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cache *sync.Map) bool {
 	if re == nil {
 		return true
 	}
@@ -447,28 +488,43 @@ func bodyMatch(db *sql.DB, dir string, r *row, side int, re *regexp.Regexp, cach
 		return false
 	}
 	key := strconv.Itoa(side) + hash + "\x00" + cenc
-	if m, ok := cache[key]; ok {
-		return m
+	if m, ok := cache.Load(key); ok {
+		return m.(bool)
 	}
 	m := false
 	if rc, err := openBody(dir, hash); err == nil {
 		dec, _, err := decode(rc, cenc)
 		er := &errReader{r: dec}
 		if err == nil {
-			m = re.MatchReader(bufio.NewReader(er))
+			m = matchBody(re, er)
 		}
 		rc.Close()
 		// A body that doesn't decode is searched as stored, as px show shows it.
 		// It is opened again, since decode may have read part of it.
 		if err != nil || !m && er.err != nil {
 			if rc, err := openBody(dir, hash); err == nil {
-				m = re.MatchReader(bufio.NewReader(rc))
+				m = matchBody(re, rc)
 				rc.Close()
 			}
 		}
 	}
-	cache[key] = m
+	cache.Store(key, m)
 	return m
+}
+
+var bodyBufs = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+// matchBody reports whether re matches what r holds. A regex searches bytes in
+// memory several times faster than a reader, so only a large body is streamed.
+func matchBody(re *regexp.Regexp, r io.Reader) bool {
+	const inMemory = 4 << 20
+	buf := bodyBufs.Get().(*bytes.Buffer)
+	defer bodyBufs.Put(buf)
+	buf.Reset()
+	if n, _ := buf.ReadFrom(io.LimitReader(r, inMemory)); n < inMemory {
+		return re.Match(buf.Bytes())
+	}
+	return re.MatchReader(bufio.NewReader(io.MultiReader(buf, r)))
 }
 
 // errReader keeps the first read error, which MatchReader takes for the end.
@@ -567,7 +623,7 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		}
 		w.ahead = true
 		n, last := 0, int64(0)
-		err = scan(db, tg.dir, f, w, asc, bound, *limit, func(r *row) bool {
+		err = scan(context.Background(), db, tg.dir, f, w, asc, bound, *limit, func(r *row) bool {
 			p.print(r)
 			n++
 			last = r.id
@@ -672,12 +728,12 @@ func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit
 			batch = append(batch, r)
 		}
 		rows.Close()
-		cache := map[string]bool{}
+		match := f.bodyMatcher(db, dir)
 		for _, r := range batch {
 			if r.seq > seq {
 				seq = r.seq
 			}
-			if n >= limit || !bodyMatch(db, dir, r, 0, f.reqRE, cache) || !bodyMatch(db, dir, r, 1, f.respRE, cache) {
+			if n >= limit || !match(r) {
 				continue
 			}
 			p.print(r)
@@ -762,11 +818,23 @@ func setupHosts(fs *flag.FlagSet) func([]string) error {
 		}
 		var list []hostRow
 		if f.reqRE == nil && f.respRE == nil {
+			// With no filter but the host, the host index alone gives the counts.
+			// Any other needs the rows: +host keeps SQLite from looking each one
+			// up in the host index's order.
+			by := "host"
+			if len(w.conds) > 0 {
+				by = "+host"
+				var lo int64
+				if w.since > 0 {
+					db.QueryRow("SELECT COALESCE(MIN(id),0) FROM "+periodStart, w.since).Scan(&lo)
+				}
+				defer startAhead(context.Background(), db, lo, 0, true)()
+			}
 			if err := w.resolveHosts(db); err != nil {
 				return err
 			}
-			rows, err := db.Query("SELECT host, COUNT(*) c, MAX(start_ms) FROM requests WHERE "+w.sql()+
-				" GROUP BY host ORDER BY c DESC, host LIMIT ?", append(w.args, *limit)...)
+			rows, err := db.Query("SELECT host, c, (SELECT start_ms FROM requests WHERE id=newest) FROM (SELECT host, COUNT(*) c, MAX(id) newest"+
+				" FROM requests WHERE "+w.sql()+" GROUP BY "+by+" ORDER BY c DESC, host LIMIT ?) ORDER BY c DESC, host", append(w.args, *limit)...)
 			if err != nil {
 				return err
 			}
@@ -778,7 +846,8 @@ func setupHosts(fs *flag.FlagSet) func([]string) error {
 			rows.Close()
 		} else {
 			idx := map[string]int{}
-			err := scan(db, tg.dir, f, w, false, 0, 0, func(r *row) bool {
+			w.ahead = true
+			err := scan(context.Background(), db, tg.dir, f, w, false, 0, 0, func(r *row) bool {
 				i, ok := idx[r.host]
 				if !ok {
 					i = len(list)

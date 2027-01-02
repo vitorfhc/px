@@ -154,7 +154,7 @@ func waitRows(t *testing.T, n int) []*row {
 	defer db.Close()
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		var rows []*row
-		if err := scan(db, "", &filters{}, &where{conds: []string{"seq > 0"}}, true, 0, 0, func(r *row) bool { rows = append(rows, r); return true }); err != nil {
+		if err := scan(context.Background(), db, "", &filters{}, &where{conds: []string{"seq > 0"}}, true, 0, 0, func(r *row) bool { rows = append(rows, r); return true }); err != nil {
 			t.Fatal(err)
 		}
 		if len(rows) >= n {
