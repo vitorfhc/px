@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS requests(
 CREATE INDEX IF NOT EXISTS requests_host ON requests(host);
 CREATE INDEX IF NOT EXISTS requests_start ON requests(start_ms);
 CREATE INDEX IF NOT EXISTS requests_seq ON requests(seq);
+CREATE INDEX IF NOT EXISTS requests_kind ON requests(kind) WHERE kind<>'http';
 CREATE TABLE IF NOT EXISTS headers(k INTEGER PRIMARY KEY, raw TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ws_frames(
   id INTEGER NOT NULL, n INTEGER NOT NULL, dir INTEGER NOT NULL, t_ms INTEGER NOT NULL,

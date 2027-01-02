@@ -465,7 +465,7 @@ func openStreams(target, label string) (n int) {
 		return 0
 	}
 	defer db.Close()
-	db.QueryRow("SELECT COUNT(*) FROM requests WHERE state='pending' AND label=? AND (kind IN ('sse','ws') OR start_ms<?)",
+	db.QueryRow("SELECT COUNT(*) FROM requests WHERE seq=0 AND state='pending' AND label=? AND (kind IN ('sse','ws') OR start_ms<?)",
 		label, time.Now().Add(-time.Second).UnixMilli()).Scan(&n)
 	return n
 }

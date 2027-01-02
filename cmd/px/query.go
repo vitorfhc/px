@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -135,6 +136,8 @@ type where struct {
 	conds             []string
 	args              []any
 	hostRE, notHostRE *regexp.Regexp
+	since             int64 // --since in ms, or 0
+	ahead             bool  // read ahead of a page that takes long, as px ls does
 }
 
 // pathQuery is a row's path with its query, if it has one.
@@ -187,15 +190,18 @@ func (f *filters) build() (*where, error) {
 		}
 		w.conds = append(w.conds, "start_ms "+t.op+" ?")
 		w.args = append(w.args, tm.UnixMilli())
+		if t.op == ">=" {
+			w.since = tm.UnixMilli()
+		}
 	}
 	if f.sse {
-		w.conds = append(w.conds, "kind='sse'")
+		w.conds = append(w.conds, "kind<>'http' AND kind='sse'") // as requests_kind has it, or SQLite won't use it
 	}
 	if f.ws {
-		w.conds = append(w.conds, "kind='ws'")
+		w.conds = append(w.conds, "kind<>'http' AND kind='ws'")
 	}
 	if f.pending {
-		w.conds = append(w.conds, "state='pending'")
+		w.conds = append(w.conds, "seq=0 AND state='pending'") // seq is 0 until a row is final, and has an index
 	}
 	if f.req != "" {
 		if f.reqRE, err = compile("req", f.req, "%s"); err != nil {
@@ -293,29 +299,45 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 		page = limit
 	}
 	cache := map[string]bool{}
+	// Newest first, --since ends the scan at the oldest id of the period, where
+	// start_ms alone would have SQLite read on to the first row. The first 1,000
+	// rows of the period name that id, unless the clock was set back.
+	var floor sql.NullInt64
+	if w.since > 0 && !asc {
+		var top int64
+		if err := db.QueryRow(`SELECT MIN(id), (SELECT COALESCE(MAX(id),0) FROM requests) FROM (SELECT id FROM requests
+			INDEXED BY requests_start WHERE start_ms >= ? ORDER BY start_ms LIMIT 1000)`, w.since).Scan(&floor, &top); err != nil || !floor.Valid {
+			return err
+		}
+		if !f.floorPays(floor.Int64, top) {
+			floor = sql.NullInt64{}
+		}
+	}
 	for {
 		q := "SELECT " + rowCols + " FROM requests WHERE " + w.sql()
 		args := append([]any{}, w.args...)
+		if floor.Valid {
+			q += " AND id >= ?"
+			args = append(args, floor.Int64)
+		}
 		if bound > 0 {
 			q += " AND id " + cmp + " ?"
 			args = append(args, bound)
 		}
 		q += " ORDER BY id " + order + " LIMIT " + strconv.Itoa(page)
-		rows, err := db.Query(q, args...)
-		if err != nil {
-			return err
-		}
-		var batch []*row
-		for rows.Next() {
-			r, err := scanRow(rows)
-			if err != nil {
-				rows.Close()
-				return err
+		stop := func() {}
+		if w.ahead {
+			lo, hi := floor.Int64, bound
+			if asc {
+				lo, hi = bound, 0
 			}
-			batch = append(batch, r)
+			ctx, cancel := context.WithCancel(context.Background())
+			t := time.AfterFunc(100*time.Millisecond, func() { readAhead(ctx, db, lo, hi, asc) })
+			stop = func() { t.Stop(); cancel() }
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		batch, err := readPage(db, q, args)
+		stop()
+		if err != nil {
 			return err
 		}
 		for _, r := range batch {
@@ -328,9 +350,84 @@ func scan(db *sql.DB, dir string, f *filters, w *where, asc bool, bound int64, l
 			}
 		}
 		if len(batch) < page {
-			return nil
+			if !floor.Valid {
+				return nil
+			}
+			// Rows from before the clock was set back. +id, or SQLite walks the ids.
+			var below sql.NullInt64
+			if err := db.QueryRow("SELECT MIN(+id) FROM requests INDEXED BY requests_start WHERE start_ms >= ? AND id < ?",
+				w.since, floor.Int64).Scan(&below); err != nil || !below.Valid {
+				return err
+			}
+			if bound == 0 || floor.Int64 < bound {
+				bound = floor.Int64
+			}
+			floor = below
 		}
 	}
+}
+
+// floorPays reports whether ending a scan at the id floor saves more than it
+// costs: once the rows run out, a pass over the time index of the whole period,
+// 1.5 s for 2.5M rows. It saves reading the ids below, which the index of a
+// host, a kind or the pending rows mostly saves already.
+func (f *filters) floorPays(floor, top int64) bool {
+	saved := floor
+	if f.host != "" || f.sse || f.ws || f.pending {
+		saved = min(saved, 200_000)
+	}
+	return top-floor <= saved
+}
+
+func readPage(db *sql.DB, q string, args []any) ([]*row, error) {
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var batch []*row
+	for rows.Next() {
+		r, err := scanRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		batch = append(batch, r)
+	}
+	return batch, rows.Err()
+}
+
+// readAhead reads the rows from id lo to hi, or to the newest if hi is 0, into
+// the system's file cache ahead of a scan, eight ranges at once, until ctx ends. Rows lie scattered between headers, so
+// a filter that matches little waits for one small read after another: 20 s on
+// a store of 2.9M requests, 5 s with this.
+func readAhead(ctx context.Context, db *sql.DB, lo, hi int64, asc bool) {
+	var top int64
+	if db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM requests").Scan(&top) != nil {
+		return
+	}
+	if hi == 0 || hi > top {
+		hi = top
+	}
+	const size = 20000
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				k := next.Add(1)
+				from := hi - k*size
+				if asc {
+					from = lo + (k-1)*size
+				}
+				if from >= hi || from+size <= lo {
+					return
+				}
+				var n int64
+				db.QueryRowContext(ctx, "SELECT COUNT(ttfb_ms) FROM requests NOT INDEXED WHERE id > ? AND id <= ?", from, from+size).Scan(&n)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // bodyMatch checks a side's headers, then its decoded body, decoding each
@@ -468,6 +565,7 @@ func setupLs(fs *flag.FlagSet) func([]string) error {
 		if hasAfter {
 			bound, asc = *after, true
 		}
+		w.ahead = true
 		n, last := 0, int64(0)
 		err = scan(db, tg.dir, f, w, asc, bound, *limit, func(r *row) bool {
 			p.print(r)
@@ -559,8 +657,8 @@ func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit
 		return err
 	}
 	n := 0
-	emit := func(q string, args ...any) error {
-		rows, err := db.Query("SELECT "+rowCols+" FROM requests WHERE "+w.sql()+" AND "+q, append(append([]any{}, w.args...), args...)...)
+	emit := func(from, q string, args ...any) error {
+		rows, err := db.Query("SELECT "+rowCols+" FROM "+from+" WHERE "+w.sql()+" AND "+q, append(append([]any{}, w.args...), args...)...)
 		if err != nil {
 			return err
 		}
@@ -590,13 +688,14 @@ func followRows(db *sql.DB, dir string, f *filters, w *where, after int64, limit
 	}
 	start := seq
 	if after >= 0 {
-		if err := emit("id > ? AND seq > 0 AND seq <= ? ORDER BY id", after, start); err != nil {
+		if err := emit("requests", "id > ? AND seq > 0 AND seq <= ? ORDER BY id", after, start); err != nil {
 			return err
 		}
 		seq = start
 	}
 	for n < limit && time.Now().Before(deadline) {
-		if err := emit("seq > ? AND id > ? ORDER BY seq", seq, after); err != nil {
+		// Without the hint, --sse and --ws read every row of their kind each time.
+		if err := emit("requests INDEXED BY requests_seq", "seq > ? AND id > ? ORDER BY seq", seq, after); err != nil {
 			return err
 		}
 		if n < limit {

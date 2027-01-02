@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -371,5 +372,99 @@ func TestAnalyzeFollowsGrowth(t *testing.T) {
 	}
 	if got := tick(1, func() { w.rows, w.analyzed = 5_000_000, 100_000 }); got != "51 51" {
 		t.Errorf("a big store was analyzed again: %q", got)
+	}
+}
+
+// These filters match few rows, and each read all 2.9M of a big store to list
+// them: 20 s with a cold cache.
+func TestRareFiltersUseIndexes(t *testing.T) {
+	db, w := testStore(t, t.TempDir())
+	defer db.Close()
+	w.close()
+	for _, f := range []filters{{pending: true}, {sse: true}, {ws: true}} {
+		wh, err := f.build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.Query("EXPLAIN QUERY PLAN SELECT " + rowCols + " FROM requests WHERE " + wh.sql() + " ORDER BY id DESC LIMIT 20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id, parent, unused int
+			var step string
+			rows.Scan(&id, &parent, &unused, &step)
+			if !strings.HasPrefix(step, "SEARCH requests USING INDEX") {
+				t.Errorf("%s: %s", wh.sql(), step)
+			}
+		}
+		rows.Close()
+	}
+}
+
+// --since ends the scan at the period's oldest id, and still finds rows with
+// older ids, stored before the clock was set back.
+func TestSinceClockSetBack(t *testing.T) {
+	dir := t.TempDir()
+	db, w := testStore(t, dir)
+	now := time.Now().UnixMilli()
+	add := func(n int, start int64) {
+		for range n {
+			w.begin(&row{host: "h", start: start}, "")
+			start++
+		}
+	}
+	add(600, now+3_600_000) // the clock was an hour ahead
+	add(1500, now-7_200_000)
+	add(1500, now-60_000)
+	w.close()
+	db.Close()
+	for _, c := range []struct {
+		since string
+		want  int
+	}{{"1h", 2100}, {"3h", 3600}, {"0s", 600}} {
+		if n := count(t, dir, &filters{since: c.since}); n != c.want {
+			t.Errorf("--since %s: %d rows, want %d", c.since, n, c.want)
+		}
+	}
+	rdb, err := openRead(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdb.Close()
+	f := &filters{since: "1h"}
+	wh, _ := f.build()
+	var ids []int64
+	wh.ahead = true
+	if err := scan(rdb, dir, f, wh, false, 2200, 0, func(r *row) bool { ids = append(ids, r.id); return true }); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 699 || ids[0] != 2199 || ids[98] != 2101 || ids[99] != 600 || ids[698] != 1 {
+		t.Errorf("--since 1h --before-id 2200: %d rows, from %v", len(ids), ids[:min(3, len(ids))])
+	}
+	for _, asc := range []bool{false, true} { // it ends by itself, past either end
+		readAhead(t.Context(), rdb, 700, 0, asc)
+	}
+}
+
+// The pass that ends --since took 1.6 s for a host with 1,500 rows, which its
+// index finds at once.
+func TestFloorPays(t *testing.T) {
+	const top = 2_900_000
+	for _, c := range []struct {
+		f      filters
+		period int64
+		want   bool
+	}{
+		{filters{}, 20_000, true},
+		{filters{}, 1_000_000, true},
+		{filters{}, 2_500_000, false}, // it saves fewer rows than it reads
+		{filters{host: "a"}, 20_000, true},
+		{filters{host: "a"}, 1_000_000, false},
+		{filters{ws: true}, 1_000_000, false},
+	} {
+		if got := c.f.floorPays(top-c.period, top); got != c.want {
+			t.Errorf("host %q, ws %v, %d rows in the period: %v", c.f.host, c.f.ws, c.period, got)
+		}
 	}
 }
